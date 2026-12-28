@@ -1,0 +1,256 @@
+import React from 'react';
+import { Ear, EarOff, Volume2 } from 'lucide-react';
+import { EngineEffectsState } from '../audio/AudioEngine';
+import { AMBIENCE_OPTIONS } from '../audio/propCatalog';
+
+interface EffectsRackProps {
+  effects: EngineEffectsState;
+  elevation: number;
+  onChangeEffects: (patch: Partial<EngineEffectsState>) => void;
+  onChangeElevation: (val: number) => void;
+}
+
+export const EffectsRack: React.FC<EffectsRackProps> = ({
+  effects,
+  elevation,
+  onChangeEffects,
+  onChangeElevation,
+}) => {
+  const elevText =
+    elevation > 0.2 ? '头顶上方' : elevation < -0.2 ? '颈侧下方' : '耳道平齐';
+
+  return (
+    <aside className="side-panel right">
+      <div className="panel-header">
+        <span className="panel-title">人头麦声学链 · DSP</span>
+        <span className="tabular" style={{ fontSize: 10, color: 'var(--sage)' }}>
+          HRTF · 48kHz
+        </span>
+      </div>
+
+      <div className="panel-scroll">
+        {/* 近讲与空间高度 */}
+        <section className="rack-section">
+          <div className="rack-header">
+            <span className="rack-title">近讲效应与高度</span>
+            <span className="rack-sub">Proximity</span>
+          </div>
+
+          <div className="slider-row">
+            <div className="slider-label-row">
+              <span>贴耳低频温热增强</span>
+              <span className="slider-val tabular">
+                {Math.round(effects.proximityStrength * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              className="asim-slider"
+              min={0}
+              max={1}
+              step={0.01}
+              value={effects.proximityStrength}
+              onChange={(e) =>
+                onChangeEffects({ proximityStrength: parseFloat(e.target.value) })
+              }
+            />
+          </div>
+
+          <div className="slider-row">
+            <div className="slider-label-row">
+              <span>道具高度角 (Elevation)</span>
+              <span className="slider-val tabular">
+                {elevText} ({elevation >= 0 ? '+' : ''}
+                {Math.round(elevation * 45)}°)
+              </span>
+            </div>
+            <input
+              type="range"
+              className="asim-slider"
+              min={-1}
+              max={1}
+              step={0.02}
+              value={elevation}
+              onChange={(e) => onChangeElevation(parseFloat(e.target.value))}
+            />
+          </div>
+        </section>
+
+        {/* 双耳 Ping-Pong Delay */}
+        <section className="rack-section">
+          <div className="rack-header">
+            <div>
+              <div className="rack-title">双耳乒乓延迟</div>
+              <div className="rack-sub">Ping-Pong Delay</div>
+            </div>
+            <button
+              type="button"
+              className={`btn btn-sm ${effects.delayEnabled ? 'btn-active' : ''}`}
+              onClick={() => onChangeEffects({ delayEnabled: !effects.delayEnabled })}
+            >
+              {effects.delayEnabled ? '已开启' : '已旁通'}
+            </button>
+          </div>
+
+          <div className="slider-row">
+            <div className="slider-label-row">
+              <span>延迟时间 (Time)</span>
+              <span className="slider-val tabular">{Math.round(effects.delayTimeMs)} ms</span>
+            </div>
+            <input
+              type="range"
+              className="asim-slider"
+              min={80}
+              max={650}
+              step={5}
+              value={effects.delayTimeMs}
+              onChange={(e) =>
+                onChangeEffects({ delayTimeMs: parseFloat(e.target.value) })
+              }
+            />
+          </div>
+
+          <div className="slider-row">
+            <div className="slider-label-row">
+              <span>交叉反馈 (Feedback)</span>
+              <span className="slider-val tabular">
+                {Math.round(effects.delayFeedback * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              className="asim-slider"
+              min={0}
+              max={0.72}
+              step={0.01}
+              value={effects.delayFeedback}
+              onChange={(e) =>
+                onChangeEffects({ delayFeedback: parseFloat(e.target.value) })
+              }
+            />
+          </div>
+
+          <div className="slider-row">
+            <div className="slider-label-row">
+              <span>湿声比例 (Mix)</span>
+              <span className="slider-val tabular">
+                {Math.round(effects.delayMix * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              className="asim-slider"
+              min={0}
+              max={0.75}
+              step={0.01}
+              value={effects.delayMix}
+              onChange={(e) =>
+                onChangeEffects({ delayMix: parseFloat(e.target.value) })
+              }
+            />
+          </div>
+        </section>
+
+        {/* 捂耳耳压效应 */}
+        <section className="rack-section">
+          <div className="rack-header">
+            <span className="rack-title">捂耳耳压效应</span>
+            <span className="rack-sub">Ear Cupping</span>
+          </div>
+          <div className="segmented-grid">
+            <button
+              type="button"
+              className={`btn ${effects.cupLeft ? 'btn-active' : ''}`}
+              onClick={() => onChangeEffects({ cupLeft: !effects.cupLeft })}
+            >
+              {effects.cupLeft ? <EarOff size={14} /> : <Ear size={14} />}
+              左耳 (Q)
+            </button>
+            <button
+              type="button"
+              className={`btn ${effects.cupRight ? 'btn-active' : ''}`}
+              onClick={() => onChangeEffects({ cupRight: !effects.cupRight })}
+            >
+              {effects.cupRight ? <EarOff size={14} /> : <Ear size={14} />}
+              右耳 (E)
+            </button>
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+            独立对单侧声道施加 380Hz 低通闷响与 145Hz 腔体耳压峰，模拟手掌轻罩耳廓。
+          </div>
+        </section>
+
+        {/* 底噪与环境铺底 */}
+        <section className="rack-section">
+          <div className="rack-header">
+            <span className="rack-title">底噪与环境铺底</span>
+            <span className="rack-sub">Ambience</span>
+          </div>
+
+          <div className="segmented-grid">
+            {AMBIENCE_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={`seg-btn ${effects.ambienceType === opt.id ? 'active' : ''}`}
+                onClick={() => onChangeEffects({ ambienceType: opt.id })}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="slider-row">
+            <div className="slider-label-row">
+              <span>铺底电平</span>
+              <span className="slider-val tabular">
+                {Math.round(effects.ambienceVolume * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              className="asim-slider"
+              min={0}
+              max={0.85}
+              step={0.01}
+              value={effects.ambienceVolume}
+              onChange={(e) =>
+                onChangeEffects({ ambienceVolume: parseFloat(e.target.value) })
+              }
+            />
+          </div>
+        </section>
+
+        {/* 主输出与护耳限幅 */}
+        <section className="rack-section">
+          <div className="rack-header">
+            <span className="rack-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <Volume2 size={14} color="var(--amber)" />
+              主输出监听
+            </span>
+            <span className="rack-sub">Limiter -2dB</span>
+          </div>
+          <div className="slider-row">
+            <div className="slider-label-row">
+              <span>总音量 (Master)</span>
+              <span className="slider-val tabular">
+                {Math.round(effects.masterVolume * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              className="asim-slider"
+              min={0}
+              max={1.2}
+              step={0.01}
+              value={effects.masterVolume}
+              onChange={(e) =>
+                onChangeEffects({ masterVolume: parseFloat(e.target.value) })
+              }
+            />
+          </div>
+        </section>
+      </div>
+    </aside>
+  );
+};
