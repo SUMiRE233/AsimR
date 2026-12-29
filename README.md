@@ -2,28 +2,29 @@
 
 > **在线体验（GitHub Pages）**：https://sumire233.github.io/AsimR/ （请佩戴立体声耳机）
 
-本地优先、亦可纯静态在线托管的 `KU100 / 3Dio` 拟物双耳人头麦 Web 工作台：用鼠标或触控拖拽虚拟道具绕头实时做 ASMR，支持 `HRTF` 3D 空间化、近讲低频温热增强、双耳 `Ping-Pong Delay`、独立左右捂耳耳压效应（`Ear Cupping`）、多轨手法轨迹循环（`Motion Looper`），以及基于 `AudioWorklet` 的 **`48kHz / 24-bit` 无损立体声 WAV 内录导出**。
+纯前端、零后端依赖的 `KU100 / 3Dio` 拟物双耳人头麦实时 ASMR Web 工作台（`v0.2.0`）：在浏览器内直接拖拽虚拟道具绕头或探入耳道，实时体验双耳空间化、近场入耳直耦、捂耳耳压效应、多轨轨迹循环与 **`48kHz / 24-bit` 无损立体声 WAV 内录导出**。
 
-架构保持纯静态前端 + 本地无损音频资产，后续可直接套 `Tauri` 打包为独立 `.exe` 桌面软件，或接入 AI 音效生成 / 录播切片音源。
+架构保持纯静态前端 + 本地无损音频资产，支持在线托管，也可按需套 `Tauri` 打包为独立桌面软件。
 
-## 快速启动
+## 核心声学与交互特性
 
-```bash
-npm install
-npm run dev
-```
+- **远场 `HRTF` ⇄ 近场单侧耳道直耦（In-Ear Direct Capsule Injection）**
+  - 耳外区域走 `PannerNode('HRTF')` 3D 环绕定位；当倾角拉平（`+0°`）并靠近左右黄铜耳道胶囊时，平滑交叉淡入纯单侧直耦通路（理论耳间声级隔离 `> 42 dB`，避免浏览器远场低频衍射串耳）。
+  - **耳道半闭管腔体塑形**：随入耳深度动态柔化外耳高频空气散射（`16kHz → 6.6kHz`），单侧抬升 `115Hz` 鼓膜气压微振（`+8.5 dB`）并偏移管腔共鸣峰（`2.65kHz → 1.95kHz`）。
+  - **入耳回声自动闪避（Delay Ducking）**：探入耳道口时自动切断 95% 的 `Ping-Pong Delay` 发送，呈极致干声贴膜感；拉出耳外瞬间自然恢复回声。
+  - 提供 **`入耳直耦深度 (In-Ear)`** 滑杆，可停在耳道口随时拉 `0% ⇄ 95%` 对比听感。
+- **人头麦效果器链与护耳限幅**
+  - 双耳交叉反馈 `Ping-Pong Delay`（时间 / 反馈 / 干湿比可调）、独立左/右耳 **捂耳耳压效应（Ear Cupping）**（`380Hz` 低通 + `145Hz` 腔体耳压峰 + 微弱手掌次低频）。
+  - 可选环境铺底（3Dio 模拟话放底噪 / 窗外细雨 / 深夜篝火）与末端 `-2 dB` 柔和护耳 Limiter。
+- **多轨 `Motion Looper` 与 3 套实录演示配方**
+  - 最多叠加 3 条独立道具绕头循环轨迹；内置一键轮换的 3 套双耳演示配方：**日式耳搔馆**、**深夜头疗 SPA**、**呼噜伴眠屋**。
+- **`AudioWorklet` 无损内录与自定义音源槽**
+  - 直接从渲染线程采集立体声 Float32 PCM 封装为 **`48kHz / 24-bit` RIFF WAV**，支持页内回放与一键下载。
+  - 左侧道具坞底部支持拖入本地 `.wav` / `.flac` / `.ogg` / `.mp3`，一键挂载为「连续摩擦循环」或「瞬态点击切片」。
 
-打开浏览器访问 `http://localhost:5173`，**佩戴立体声耳机**后点击「开启双耳声场」或「演示预设」。
+## 内置 17 款虚拟道具与音源鸣谢
 
-如需重新拉取/重建 `48kHz / 24-bit` 高解析音源库（`public/audio/`，原始下载自动缓存在 `scripts/.audio_cache/`，建 Git 时请将其加入 `.gitignore`）：
-
-```bash
-npm run build:audio
-```
-
-## 内置 17 款虚拟道具与音源出处
-
-当前内置 **56 个 `48kHz / 24-bit PCM` WAV 文件（共 21.25 MB）**，清单见 [manifest.json](public/audio/manifest.json)：
+内置 **56 个 `48kHz / 24-bit PCM` WAV 文件（21.25 MB）**，完整元数据见 [manifest.json](public/audio/manifest.json)：
 
 | 分类 | 道具 | 音源来源与声学处理 |
 |---|---|---|
@@ -46,31 +47,31 @@ npm run build:audio
 | | 轻柔吹气 | 多共振峰气流合成（避免尖锐嘶声白噪） |
 | **环境铺底** | 3Dio 模拟底噪 / 窗外细雨 / 深夜篝火 | 实时模拟话放粉红底噪 / Google 48kHz 立体声雨声 / 程序化立体声篝火微噼啪 |
 
-- **许可边界**：DIMENSHOP 素材部允许免费/商用但**禁止将原音频直接二次打包转售**；Google Open Sound Library 属免版税自由使用。
-- **扩展自定义 / AI 生成 / 录播切片音源**：在左侧道具坞底部「导入自定义音源」直接拖入本地 `.wav` / `.flac` / `.ogg` / `.mp3`，选择「连续摩擦循环」或「瞬态点击切片」，即可立即挂载到舞台参与双耳空间化与录制。
+- **许可说明**：DIMENSHOP 素材部允许免费/商用及加工后嵌入作品使用，**禁止将原始音频文件直接二次打包转售**；Google Open Sound Library 为免版税自由使用资源。
 
-## 展示设计实验室取材清单
+## 视觉与交互设计原则
 
-取材自 `c:\Users\SUMiRE\Desktop\展示设计实验室\设计库\候选资源.md` 与 `已试用手法.md`：
+| 参考项目 | 借鉴细节 |
+|---|---|
+| [Leonxlnx/taste-skill](https://github.com/Leonxlnx/taste-skill) | 暗夜精密声学硬件色板（哑光深炭底 + 暖钨丝琥珀微光）、`tabular-nums` 等宽读数防跳动、克制边框 |
+| [emilkowalski/skills](https://github.com/emilkowalski/skills) | 拖拽光标 1:1 零延迟跟手（音频平滑 `tau=25ms`），状态切换采用临界阻尼弹簧 `cubic-bezier(0.22, 1, 0.36, 1)` |
+| 原生 `Canvas` 动态层 | 60fps 绘制各向异性声波涟漪、双耳 RMS 光晕、入耳聚焦锁环、Ping-Pong Delay 回声环与 Looper 轨迹丝带 |
+| [Explorable Explanations](https://explorabl.es/) | 参数即因果：调 Delay 时双耳胶囊按真实毫秒交替闪烁回声；贴耳探入时锁环与近讲光晕同步浮现 |
+| [Lucide](https://lucide.dev/icons/) | 线性统一的道具与耳廓控制图标 |
 
-| 来源条目 | 借鉴细节 | 刻意舍弃的部分 |
-|---|---|---|
-| `Leonxlnx/taste-skill` | 暗夜精密声学硬件色板（哑光深炭底 + 暖钨丝琥珀微光）、`tabular-nums` 等宽读数防跳动、克制边框 | 舍弃大面积毛玻璃卡片堆叠与高饱和渐变 |
-| `emilkowalski/skills` | 手搓拖拽 1:1 零延迟跟手（音频平滑 `tau=25ms`），切换与按钮使用临界阻尼弹簧 `cubic-bezier(0.22, 1, 0.36, 1)` | 舍弃拖拽光标滞后缓动（避免手眼耳失步） |
-| 原生 `Canvas` 动态层 | 60fps 绘制各向异性声波涟漪、双耳 RMS 光晕、Ping-Pong Delay 交替回声环与 Looper 轨迹丝带 | 舍弃重型 3D WebGL 场景以防风扇噪音与音频爆音 |
-| `Explorable Explanations` | 参数即因果：调 Delay 时双耳胶囊按真实毫秒交替闪烁回声；贴耳时近讲环同步浮现温热光晕 | 舍弃复杂 DAW 路由矩阵 |
-| `Lucide` | 线性清晰道具与耳廓控制图标 | 舍弃干扰沉浸听感的炫技文字特效 |
+## 本地开发与构建
 
-## 30 秒戴耳机验收路径
+```bash
+npm install
+npm run dev          # 本地开发预览（http://localhost:5173）
+npm run build        # 标准生产构建
+npm run build:pages  # GitHub Pages 子路径（/AsimR/）构建
+npm run build:audio  # 可选：重建 public/audio/ 下 48kHz/24-bit WAV 音源库
+```
 
-1. 点击底部「**演示预设**」（每次点击轮换 3 套实录配方）：**日式耳搔馆**（梵天绒球 + 医用棉签）→ **深夜头疗 SPA**（洗发水泡沫 + 精油耳沐）→ **呼噜伴眠屋**（猫咪贴耳呼噜 + 耳廓揉捏）。
-2. 在左侧分类栏筛选 `耳搔敲击` 或 `脉冲呼噜`，试搓 **魔术贴耳搔**、**近场轴体打字**、**碎冰琉璃** 或 **猫咪贴耳呼噜**。
-3. 按快捷键 `Q` / `E`（或点舞台两侧耳罩按钮）：验证左/右耳独立低通闷响与 `145Hz` 耳压腔体感。
-4. 点击右下角「**无损 WAV 内录**」录 3–5 秒后停止，试听并导出 `48kHz / 24-bit` 无损立体声 PCM WAV。
-
-## 快捷键
+## 快捷键速查
 
 - `Q` / `E`：独立切换左耳 / 右耳捂耳耳压效应
-- `Space`：待命 / 结束 Motion Looper 轨迹循环录制
+- `Space`：待命 / 结束 `Motion Looper` 轨迹循环录制
 - `M`：一键静音护耳
 - 鼠标滚轮（舞台内）：调节道具高度角（头顶 / 耳道平齐 / 颈侧）
