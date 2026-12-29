@@ -77,6 +77,7 @@ export const DummyHeadStage: React.FC<DummyHeadStageProps> = ({
     az: 45,
     distCm: 21,
     proxPct: 0,
+    inEarPct: 0,
   });
 
   const liveRipplesRef = useRef<RenderRipple[]>([]);
@@ -84,17 +85,21 @@ export const DummyHeadStage: React.FC<DummyHeadStageProps> = ({
   const propsRef = useRef({ selectedProp, cupLeft, cupRight, delayEnabled, hoverMode, elevation });
   propsRef.current = { selectedProp, cupLeft, cupRight, delayEnabled, hoverMode, elevation };
 
+  const getStageUnit = (w: number, h: number) => {
+    const svgSize = Math.min(Math.min(w, h) * 0.9, 660);
+    return Math.max(120, svgSize * 0.468);
+  };
+
   const toNorm = (clientX: number, clientY: number) => {
     const el = wrapRef.current;
     if (!el) return { nx: 0, ny: 0 };
     const rect = el.getBoundingClientRect();
-    const minSide = Math.min(rect.width, rect.height);
-    const scale = Math.max(220, minSide * 0.46);
+    const scale = getStageUnit(rect.width, rect.height);
     const nx = (clientX - (rect.left + rect.width / 2)) / scale;
     const ny = (clientY - (rect.top + rect.height / 2)) / scale;
     return {
-      nx: Math.max(-1.05, Math.min(1.05, nx)),
-      ny: Math.max(-1.05, Math.min(1.05, ny)),
+      nx: Math.max(-1.15, Math.min(1.15, nx)),
+      ny: Math.max(-1.15, Math.min(1.15, ny)),
     };
   };
 
@@ -121,7 +126,7 @@ export const DummyHeadStage: React.FC<DummyHeadStageProps> = ({
 
           const cx = w * 0.5;
           const cy = h * 0.5;
-          const unit = Math.max(220, Math.min(w, h) * 0.46);
+          const unit = getStageUnit(w, h);
           const toPx = (nx: number, ny: number) => ({ x: cx + nx * unit, y: cy + ny * unit });
 
           const meter = metersRef.current;
@@ -251,11 +256,31 @@ export const DummyHeadStage: React.FC<DummyHeadStageProps> = ({
             }
           }
 
-          // 5. 当前手持道具光标与到双耳声学连线
+          // 5. 当前手持道具光标、入耳聚焦锁环与到双耳声学连线
           const cur = cursorRef.current;
           const curPx = toPx(cur.nx, cur.ny);
           const coords = stageToListenerMeters(cur.nx, cur.ny, st.elevation);
           const isEngaged = cur.down || (st.hoverMode && cur.inside);
+
+          // 当光标探入耳道直耦区时，在该侧黄铜振膜处绘制双层收束锁定环
+          if ((cur.inside || isEngaged) && coords.inEarDepth > 0.08) {
+            const targetEar = coords.earSide < 0 ? earL : earR;
+            const d = coords.inEarDepth;
+            ctx.save();
+            ctx.strokeStyle = `rgba(223, 163, 92, ${0.28 + d * 0.62})`;
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.arc(targetEar.x, targetEar.y, 14 + (1 - d) * 18, 0, Math.PI * 2);
+            ctx.stroke();
+
+            ctx.setLineDash([3, 3]);
+            ctx.strokeStyle = `rgba(240, 200, 136, ${0.2 + d * 0.55})`;
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.arc(targetEar.x, targetEar.y, 22 + (1 - d) * 26, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+          }
 
           if (cur.inside || isEngaged) {
             ctx.save();
@@ -302,6 +327,7 @@ export const DummyHeadStage: React.FC<DummyHeadStageProps> = ({
               az: Math.round(coords.azimuthDeg),
               distCm: Math.round(coords.minEarDistMeters * 100),
               proxPct: Math.round(coords.proxFactor * 100),
+              inEarPct: Math.round(coords.inEarDepth * 100),
             });
           }
         }
@@ -365,6 +391,12 @@ export const DummyHeadStage: React.FC<DummyHeadStageProps> = ({
           </span>
           <span>
             近讲 <strong style={{ color: hud.proxPct > 35 ? 'var(--amber)' : undefined }}>{hud.proxPct}%</strong>
+          </span>
+          <span>
+            入耳{' '}
+            <strong style={{ color: hud.inEarPct > 15 ? 'var(--amber)' : undefined }}>
+              {hud.inEarPct}%
+            </strong>
           </span>
         </div>
 

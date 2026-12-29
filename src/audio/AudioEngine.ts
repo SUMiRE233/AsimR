@@ -12,6 +12,7 @@ export interface SpatialFrame {
 export interface EngineEffectsState {
   masterVolume: number;       // 0..1.2
   proximityStrength: number;  // 0..1
+  inEarStrength: number;      // 0..1 入耳直耦深度
   delayEnabled: boolean;
   delayTimeMs: number;        // 80..650
   delayFeedback: number;      // 0..0.72
@@ -43,6 +44,7 @@ export interface RippleEvent {
 export const DEFAULT_EFFECTS: EngineEffectsState = {
   masterVolume: 0.82,
   proximityStrength: 0.85,
+  inEarStrength: 0.95,
   delayEnabled: true,
   delayTimeMs: 260,
   delayFeedback: 0.38,
@@ -54,9 +56,10 @@ export const DEFAULT_EFFECTS: EngineEffectsState = {
   muted: false,
 };
 
-// 舞台坐标耳道参考位置（与 SVG 人头几何中心对齐）
-export const LEFT_EAR_POS = { nx: -0.31, ny: 0.0 };
-export const RIGHT_EAR_POS = { nx: 0.31, ny: 0.0 };
+// 舞台坐标耳道参考位置（精确对齐 680x680 SVG 中 x = ±101 的左右黄铜拾音振膜圆心）
+export const EAR_CANAL_NX = 0.3174;
+export const LEFT_EAR_POS = { nx: -EAR_CANAL_NX, ny: 0.0 };
+export const RIGHT_EAR_POS = { nx: EAR_CANAL_NX, ny: 0.0 };
 
 /**
  * 兼容本地根路径 `/` 与 GitHub Pages 子路径 `/AsimR/` 的静态资源地址解析。
@@ -92,7 +95,17 @@ interface VoiceChannel {
   filter: BiquadFilterNode;
   proxLow: BiquadFilterNode;
   proxAir: BiquadFilterNode;
+  // Path A: 耳外远场 3D HRTF 通路
   panner: PannerNode;
+  hrtfGain: GainNode;
+  voiceDelaySend: GainNode;
+  // Path B: 近场耳道直耦通路（半闭管腔体塑形 + >42dB 单侧声道隔离）
+  inEarOccludeLP: BiquadFilterNode;
+  inEarTympanicShelf: BiquadFilterNode;
+  inEarCanalPeak: BiquadFilterNode;
+  inEarGainL: GainNode;
+  inEarGainR: GainNode;
+  inEarMerger: ChannelMergerNode;
   loopSource: AudioBufferSourceNode | null;
   lastNx: number;
   lastNy: number;
@@ -103,12 +116,15 @@ interface VoiceChannel {
   sliceCursor: number;
   volumeScale: number;
   currentProx: number;
+  currentInEar: number;
   isLive: boolean;
 }
 
 /**
  * 将舞台归一化坐标映射到 Web Audio 3D 米制坐标，
- * 并对 KU100 头颅椭球表面执行防穿模投影夹紧，避免道具进入 (0,0,0) 造成相位跳变或爆音。
+ * 并计算精准的「入耳深度 (inEarDepth)」与耳道口距离。
+ * 注意：仅对送入远场 HRTF PannerNode 的坐标做椭球防穿模夹紧；
+ * 物理耳距与入耳深度基于未夹紧的真实位置计算，使道具可直接“探入”左右黄铜胶囊中心。
  */
 export function stageToListenerMeters(nx: number, ny: number, elevation: number): {
   x: number;
@@ -116,13 +132,34 @@ export function stageToListenerMeters(nx: number, ny: number, elevation: number)
   z: number;
   minEarDistMeters: number;
   proxFactor: number;
+  inEarDepth: number;
+  earSide: -1 | 1;
   azimuthDeg: number;
 } {
-  let x = nx * 0.46;
-  let z = ny * 0.46;
-  let y = elevation * 0.26;
+  const rawX = nx * 0.32;
+  const rawZ = ny * 0.32;
+  const rawY = elevation * 0.24;
 
-  // 头颅声学障板椭球半径（贴近真实人头与耳廓外沿）
+  // 左/右耳道口米制坐标恰好对齐 nx = ±0.3174, ny = 0, elevation = 0 -> 0.0 cm
+  const earOffsetX = 0.1015;
+  const dL = Math.hypot(rawX + earOffsetX, rawY, rawZ);
+  const dR = Math.hypot(rawX - earOffsetX, rawY, rawZ);
+  const minEarDistMeters = Math.min(dL, dR);
+  const earSide: -1 | 1 = rawX < 0 ? -1 : 1;
+
+  // 倾角对准门限：拉平倾角时才可对准耳道口深入
+  const elevAlign = Math.max(0, 1 - Math.abs(elevation) * 1.45);
+  const dNormL = Math.hypot(nx + EAR_CANAL_NX, ny * 0.85);
+  const dNormR = Math.hypot(nx - EAR_CANAL_NX, ny * 0.85);
+  const dNormMin = Math.min(dNormL, dNormR);
+
+  const rawInEar = Math.max(0, Math.min(1, (0.145 - dNormMin) / 0.123)) * elevAlign;
+  const inEarDepth = rawInEar * rawInEar * (3 - 2 * rawInEar);
+
+  // 头颅声学障板椭球外表面夹紧（仅作用于远场 HRTF，避免穿模进 (0,0,0) 相位突变）
+  let x = rawX;
+  let z = rawZ;
+  let y = rawY;
   const rx = 0.095;
   const ry = 0.115;
   const rz = 0.11;
@@ -136,16 +173,10 @@ export function stageToListenerMeters(nx: number, ny: number, elevation: number)
     z = -rz;
   }
 
-  // 左/右耳道口米制坐标
-  const dL = Math.hypot(x - -0.098, y, z);
-  const dR = Math.hypot(x - 0.098, y, z);
-  const minEarDistMeters = Math.min(dL, dR);
-
-  // 近讲效应：进入 0.14m 之内开始温和抬升，0.02m 贴耳处达 1.0
-  const proxFactor = Math.max(0, Math.min(1, (0.16 - minEarDistMeters) / 0.14));
+  const proxFactor = Math.max(inEarDepth, Math.max(0, Math.min(1, (0.13 - minEarDistMeters) / 0.115)));
   const azimuthDeg = (Math.atan2(x, -z) * 180) / Math.PI;
 
-  return { x, y, z, minEarDistMeters, proxFactor, azimuthDeg };
+  return { x, y, z, minEarDistMeters, proxFactor, inEarDepth, earSide, azimuthDeg };
 }
 
 export class AudioEngine {
@@ -155,7 +186,8 @@ export class AudioEngine {
   private bufferCache = new Map<string, AudioBuffer>();
   private loadingPromises = new Map<string, Promise<AudioBuffer | null>>();
 
-  private propSumBus: GainNode | null = null;
+  private propDryBus: GainNode | null = null;
+  private propDelayBus: GainNode | null = null;
   private delaySendGain: GainNode | null = null;
   private delayL: DelayNode | null = null;
   private delayR: DelayNode | null = null;
@@ -313,8 +345,10 @@ export class AudioEngine {
   }
 
   private buildMasterGraph(ctx: AudioContext): void {
-    const propSumBus = ctx.createGain();
-    propSumBus.gain.value = 1.0;
+    const propDryBus = ctx.createGain();
+    propDryBus.gain.value = 1.0;
+    const propDelayBus = ctx.createGain();
+    propDelayBus.gain.value = 1.0;
 
     const dryGain = ctx.createGain();
     dryGain.gain.value = 1.0;
@@ -339,11 +373,11 @@ export class AudioEngine {
     delayAnalyserL.fftSize = 256;
     delayAnalyserR.fftSize = 256;
 
-    // 把双耳信号混缩一点送入乒乓首端（保留空间交替感）
+    // 把延迟总线信号混缩送入乒乓首端（每个声部入耳时自动闪避 voiceDelaySend）
     const monoSend = ctx.createGain();
     monoSend.gain.value = 0.72;
-    propSumBus.connect(dryGain);
-    propSumBus.connect(monoSend);
+    propDryBus.connect(dryGain);
+    propDelayBus.connect(monoSend);
     monoSend.connect(delaySendGain);
 
     delaySendGain.connect(delayL);
@@ -411,7 +445,8 @@ export class AudioEngine {
     meterSplit.connect(analyserL, 0);
     meterSplit.connect(analyserR, 1);
 
-    this.propSumBus = propSumBus;
+    this.propDryBus = propDryBus;
+    this.propDelayBus = propDelayBus;
     this.delaySendGain = delaySendGain;
     this.delayL = delayL;
     this.delayR = delayR;
@@ -667,9 +702,10 @@ export class AudioEngine {
   public async ensureVoice(voiceId: string, propId: string, isLive = false, volumeScale = 1.0): Promise<VoiceChannel | null> {
     if (!this.ready) await this.ensureStarted();
     const ctx = this.ctx;
-    const bus = this.propSumBus;
+    const dryBus = this.propDryBus;
+    const delayBus = this.propDelayBus;
     const prop = this.propsById.get(propId);
-    if (!ctx || !bus || !prop) return null;
+    if (!ctx || !dryBus || !delayBus || !prop) return null;
 
     const existing = this.voices.get(voiceId);
     if (existing && existing.prop.id === propId) {
@@ -701,6 +737,7 @@ export class AudioEngine {
     proxAir.frequency.value = 9500;
     proxAir.gain.value = 0;
 
+    // Path A: 耳外远场 3D HRTF 通路
     const panner = ctx.createPanner();
     panner.panningModel = 'HRTF';
     panner.distanceModel = 'inverse';
@@ -713,12 +750,56 @@ export class AudioEngine {
     panner.positionY.value = 0;
     panner.positionZ.value = -0.18;
 
+    const hrtfGain = ctx.createGain();
+    hrtfGain.gain.value = 1.0;
+
+    const voiceDelaySend = ctx.createGain();
+    voiceDelaySend.gain.value = 1.0;
+
+    // Path B: 近场耳道直耦通路（半闭管腔体塑形 + 单侧振膜高隔离直通）
+    const inEarOccludeLP = ctx.createBiquadFilter();
+    inEarOccludeLP.type = 'lowpass';
+    inEarOccludeLP.frequency.value = 16000;
+    inEarOccludeLP.Q.value = 0.8;
+
+    const inEarTympanicShelf = ctx.createBiquadFilter();
+    inEarTympanicShelf.type = 'lowshelf';
+    inEarTympanicShelf.frequency.value = 115;
+    inEarTympanicShelf.gain.value = 0;
+
+    const inEarCanalPeak = ctx.createBiquadFilter();
+    inEarCanalPeak.type = 'peaking';
+    inEarCanalPeak.frequency.value = 2600;
+    inEarCanalPeak.Q.value = 1.6;
+    inEarCanalPeak.gain.value = 0;
+
+    const inEarGainL = ctx.createGain();
+    inEarGainL.gain.value = 0;
+    const inEarGainR = ctx.createGain();
+    inEarGainR.gain.value = 0;
+    const inEarMerger = ctx.createChannelMerger(2);
+
     loopGain.connect(filter);
     filter.connect(inputGain);
     inputGain.connect(proxLow);
     proxLow.connect(proxAir);
+
+    // 连接 Path A
     proxAir.connect(panner);
-    panner.connect(bus);
+    panner.connect(hrtfGain);
+    hrtfGain.connect(dryBus);
+    hrtfGain.connect(voiceDelaySend);
+    voiceDelaySend.connect(delayBus);
+
+    // 连接 Path B
+    proxAir.connect(inEarOccludeLP);
+    inEarOccludeLP.connect(inEarTympanicShelf);
+    inEarTympanicShelf.connect(inEarCanalPeak);
+    inEarCanalPeak.connect(inEarGainL);
+    inEarCanalPeak.connect(inEarGainR);
+    inEarGainL.connect(inEarMerger, 0, 0);
+    inEarGainR.connect(inEarMerger, 0, 1);
+    inEarMerger.connect(dryBus);
 
     const voice: VoiceChannel = {
       id: voiceId,
@@ -729,6 +810,14 @@ export class AudioEngine {
       proxLow,
       proxAir,
       panner,
+      hrtfGain,
+      voiceDelaySend,
+      inEarOccludeLP,
+      inEarTympanicShelf,
+      inEarCanalPeak,
+      inEarGainL,
+      inEarGainR,
+      inEarMerger,
       loopSource: null,
       lastNx: 0,
       lastNy: -0.6,
@@ -739,6 +828,7 @@ export class AudioEngine {
       sliceCursor: 0,
       volumeScale,
       currentProx: 0,
+      currentInEar: 0,
       isLive,
     };
 
@@ -786,6 +876,14 @@ export class AudioEngine {
       v.proxLow.disconnect();
       v.proxAir.disconnect();
       v.panner.disconnect();
+      v.hrtfGain.disconnect();
+      v.voiceDelaySend.disconnect();
+      v.inEarOccludeLP.disconnect();
+      v.inEarTympanicShelf.disconnect();
+      v.inEarCanalPeak.disconnect();
+      v.inEarGainL.disconnect();
+      v.inEarGainR.disconnect();
+      v.inEarMerger.disconnect();
     } catch {
       // ignore teardown errors
     }
@@ -797,12 +895,10 @@ export class AudioEngine {
     v.loopGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.055);
   }
 
-  public updateVoice(voiceId: string, frame: SpatialFrame): void {
-    const v = this.voices.get(voiceId);
-    if (!v || !this.ctx) return;
-    const ctx = this.ctx;
-    const now = ctx.currentTime;
-
+  private applySpatialRouting(v: VoiceChannel, frame: SpatialFrame, now: number): {
+    proxAmp: number;
+    inEarApplied: number;
+  } {
     const coords = stageToListenerMeters(frame.nx, frame.ny, frame.elevation);
     v.panner.positionX.setTargetAtTime(coords.x, now, 0.014);
     v.panner.positionY.setTargetAtTime(coords.y, now, 0.014);
@@ -810,8 +906,48 @@ export class AudioEngine {
 
     v.currentProx = coords.proxFactor;
     const proxAmp = coords.proxFactor * this.effects.proximityStrength;
-    v.proxLow.gain.setTargetAtTime(proxAmp * 10.5, now, 0.035);
-    v.proxAir.gain.setTargetAtTime(proxAmp * 5.2, now, 0.035);
+    const d = coords.inEarDepth * this.effects.inEarStrength;
+    v.currentInEar = d;
+
+    // 抑制远场前置低频随 d 增大对对侧耳造成衍射串音，把贴膜低频交给 Path B 纯单侧输出
+    v.proxLow.gain.setTargetAtTime(proxAmp * 6.5 * (1 - d * 0.85), now, 0.025);
+    v.proxAir.gain.setTargetAtTime(proxAmp * 5.2 * (1 - d * 0.45), now, 0.025);
+
+    // 等功率交叉淡化：耳外 HRTF ⇄ 耳道单侧直耦
+    const hrtfWeight = Math.cos(d * Math.PI * 0.5);
+    const directWeight = Math.sin(d * Math.PI * 0.5);
+    v.hrtfGain.gain.setTargetAtTime(hrtfWeight, now, 0.018);
+
+    // 入耳自动闪避回声：进入耳道瞬间切断 95% 乒乓延迟发送，保持极致干声贴膜感
+    v.voiceDelaySend.gain.setTargetAtTime(1 - d * 0.95, now, 0.025);
+
+    // 耳道半闭管腔体塑形：柔化外耳高频散射 + 鼓膜气压微振 + 管腔共振峰偏移
+    v.inEarOccludeLP.frequency.setTargetAtTime(16000 - d * 9400, now, 0.025);
+    v.inEarTympanicShelf.gain.setTargetAtTime(d * 8.5, now, 0.025);
+    v.inEarCanalPeak.frequency.setTargetAtTime(2650 - d * 700, now, 0.025);
+    v.inEarCanalPeak.gain.setTargetAtTime(d * 4.2, now, 0.025);
+
+    // >42dB 单侧胶囊隔离（对侧仅留极微弱骨导质感，彻底消除双耳正中拉扯）
+    const ipsiGain = directWeight * 1.16;
+    const contraGain = directWeight * 0.007 * (1 - d * 0.5);
+    if (coords.earSide < 0) {
+      v.inEarGainL.gain.setTargetAtTime(ipsiGain, now, 0.018);
+      v.inEarGainR.gain.setTargetAtTime(contraGain, now, 0.018);
+    } else {
+      v.inEarGainL.gain.setTargetAtTime(contraGain, now, 0.018);
+      v.inEarGainR.gain.setTargetAtTime(ipsiGain, now, 0.018);
+    }
+
+    return { proxAmp, inEarApplied: d };
+  }
+
+  public updateVoice(voiceId: string, frame: SpatialFrame): void {
+    const v = this.voices.get(voiceId);
+    if (!v || !this.ctx) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+
+    const { proxAmp } = this.applySpatialRouting(v, frame, now);
 
     const moved = Math.hypot(frame.nx - v.lastNx, frame.ny - v.lastNy);
     v.lastNx = frame.nx;
@@ -910,11 +1046,8 @@ export class AudioEngine {
         await this.loadBuffer(nextUrl);
       }
     }
-    const coords = stageToListenerMeters(frame.nx, frame.ny, frame.elevation);
     const now = this.ctx.currentTime;
-    v.panner.positionX.setTargetAtTime(coords.x, now, 0.008);
-    v.panner.positionY.setTargetAtTime(coords.y, now, 0.008);
-    v.panner.positionZ.setTargetAtTime(coords.z, now, 0.008);
+    this.applySpatialRouting(v, frame, now);
     this.triggerSliceOnVoice(v, frame.nx, frame.ny, 0.92, 'impulse');
   }
 

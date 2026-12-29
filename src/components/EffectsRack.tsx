@@ -38,6 +38,26 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
 
           <div className="slider-row">
             <div className="slider-label-row">
+              <span>入耳直耦深度 (In-Ear)</span>
+              <span className="slider-val tabular">
+                {Math.round(effects.inEarStrength * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              className="asim-slider"
+              min={0}
+              max={1}
+              step={0.01}
+              value={effects.inEarStrength}
+              onChange={(e) =>
+                onChangeEffects({ inEarStrength: parseFloat(e.target.value) })
+              }
+            />
+          </div>
+
+          <div className="slider-row">
+            <div className="slider-label-row">
               <span>贴耳低频温热增强</span>
               <span className="slider-val tabular">
                 {Math.round(effects.proximityStrength * 100)}%
