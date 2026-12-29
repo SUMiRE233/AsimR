@@ -1,10 +1,15 @@
+import { PinnaZone } from '../audio/pinnaZones';
+
 export interface MotionPoint {
   t: number; // ms since loop start
-  nx: number;
-  ny: number;
-  elevation: number;
+  x: number; // 3D 米制坐标：+X 右耳 / +Y 头顶 / -Z 额前人脸 / +Z 后脑
+  y: number;
+  z: number;
   speed: number;
   active: boolean;
+  zone?: PinnaZone;
+  earSide?: -1 | 1;
+  contactDepth?: number;
 }
 
 export interface MotionLoopLayer {
@@ -35,9 +40,13 @@ export const DEMO_RECIPES: DemoPresetRecipe[] = [
   { id: 'cat_nap', title: '呼噜伴眠屋', subtitle: '猫咪贴耳呼噜 + 耳廓揉捏' },
 ];
 
-export function sampleLoopAt(points: MotionPoint[], cursorMs: number, durationMs: number): MotionPoint {
+export function sampleLoopAt(
+  points: MotionPoint[],
+  cursorMs: number,
+  durationMs: number
+): MotionPoint {
   if (points.length === 0) {
-    return { t: 0, nx: 0, ny: -0.6, elevation: 0, speed: 0, active: false };
+    return { t: 0, x: 0, y: 0, z: -0.2, speed: 0, active: false };
   }
   if (points.length === 1 || durationMs <= 0) {
     return points[0];
@@ -58,16 +67,22 @@ export function sampleLoopAt(points: MotionPoint[], cursorMs: number, durationMs
   const alpha = (t - a.t) / (b.t - a.t);
   return {
     t,
-    nx: a.nx + (b.nx - a.nx) * alpha,
-    ny: a.ny + (b.ny - a.ny) * alpha,
-    elevation: a.elevation + (b.elevation - a.elevation) * alpha,
+    x: a.x + (b.x - a.x) * alpha,
+    y: a.y + (b.y - a.y) * alpha,
+    z: a.z + (b.z - a.z) * alpha,
     speed: a.speed + (b.speed - a.speed) * alpha,
     active: alpha < 0.5 ? a.active : b.active,
+    zone: alpha < 0.5 ? a.zone : b.zone,
+    earSide: alpha < 0.5 ? a.earSide : b.earSide,
+    contactDepth:
+      a.contactDepth !== undefined && b.contactDepth !== undefined
+        ? a.contactDepth + (b.contactDepth - a.contactDepth) * alpha
+        : undefined,
   };
 }
 
 /**
- * 3 套高人气实录 ASMR 双耳演示配方，点击底部「演示预设」即可依次轮换体验。
+ * 3 套真正的 3D 立体双耳演示配方（米制坐标，含头顶 +Y 环绕、耳背 +Z 揉搓与耳道贴膜）。
  */
 export function buildDemoLayers(presetIndex = 0): {
   recipe: DemoPresetRecipe;
@@ -77,7 +92,7 @@ export function buildDemoLayers(presetIndex = 0): {
   const recipe = DEMO_RECIPES[idx];
 
   if (idx === 1) {
-    // 配方 2：深夜头疗 SPA（洗发水泡沫环绕揉洗 + 精油耳沐双耳推拿）
+    // 配方 2：深夜头疗 SPA（洗发水泡沫跨头顶 3D 弧线揉洗 + 精油耳沐贴耳背/耳垂推拿）
     const foamPts: MotionPoint[] = [];
     const foamDur = 8000;
     for (let i = 0; i <= 180; i++) {
@@ -85,10 +100,10 @@ export function buildDemoLayers(presetIndex = 0): {
       const ang = u * Math.PI * 2;
       foamPts.push({
         t: u * foamDur,
-        nx: Math.cos(ang) * 0.44,
-        ny: Math.sin(ang) * 0.34,
-        elevation: 0.25 + Math.sin(ang * 2) * 0.15,
-        speed: 0.65 + 0.35 * Math.sin(ang * 3),
+        x: Math.cos(ang) * 0.14,
+        y: 0.085 + Math.sin(ang * 2) * 0.055,
+        z: Math.sin(ang) * 0.13,
+        speed: 0.24 + 0.14 * Math.sin(ang * 3),
         active: true,
       });
     }
@@ -100,10 +115,10 @@ export function buildDemoLayers(presetIndex = 0): {
       const ang = u * Math.PI * 2;
       oilPts.push({
         t: u * oilDur,
-        nx: Math.sin(ang) * 0.42,
-        ny: Math.sin(ang * 2) * 0.18,
-        elevation: -0.05,
-        speed: 0.48 + 0.38 * Math.abs(Math.cos(ang)),
+        x: Math.sin(ang) * 0.135,
+        y: -0.02 + Math.cos(ang * 2) * 0.032,
+        z: 0.025 + Math.sin(ang * 2) * 0.045,
+        speed: 0.18 + 0.12 * Math.abs(Math.cos(ang)),
         active: true,
       });
     }
@@ -113,7 +128,7 @@ export function buildDemoLayers(presetIndex = 0): {
       layers: [
         {
           id: 'demo_foam',
-          label: '轨道 1 · 泡沫环绕',
+          label: '轨道 1 · 泡沫头疗',
           propId: 'shampoo_foam',
           propName: '洗发水泡沫',
           color: '#a3c1cb',
@@ -126,7 +141,7 @@ export function buildDemoLayers(presetIndex = 0): {
         },
         {
           id: 'demo_oil',
-          label: '轨道 2 · 精油推拿',
+          label: '轨道 2 · 精油耳沐',
           propId: 'essential_oil',
           propName: '精油耳沐',
           color: '#d4b87e',
@@ -142,7 +157,7 @@ export function buildDemoLayers(presetIndex = 0): {
   }
 
   if (idx === 2) {
-    // 配方 3：呼噜伴眠屋（猫咪贴耳呼噜左耳微鼾驻留 + 耳廓揉捏右耳慢按）
+    // 配方 3：呼噜伴眠屋（猫咪左耳贴膜呼噜 + 耳廓揉捏右耳背/耳垂立体慢按）
     const catPts: MotionPoint[] = [];
     const catDur = 7600;
     for (let i = 0; i <= 150; i++) {
@@ -150,11 +165,14 @@ export function buildDemoLayers(presetIndex = 0): {
       const ang = u * Math.PI * 2;
       catPts.push({
         t: u * catDur,
-        nx: -0.36 + Math.sin(ang) * 0.05,
-        ny: 0.04 + Math.cos(ang) * 0.07,
-        elevation: -0.08,
-        speed: 0.08,
+        x: -0.105 + Math.sin(ang) * 0.012,
+        y: -0.008 + Math.cos(ang) * 0.018,
+        z: 0.012 + Math.sin(ang * 2) * 0.016,
+        speed: 0.03,
         active: true,
+        zone: 'canal',
+        earSide: -1,
+        contactDepth: 0.92,
       });
     }
 
@@ -163,13 +181,17 @@ export function buildDemoLayers(presetIndex = 0): {
     for (let i = 0; i <= 140; i++) {
       const u = i / 140;
       const ang = u * Math.PI * 2;
+      const isBehind = Math.sin(ang) > 0;
       masPts.push({
         t: u * masDur,
-        nx: 0.35 + Math.cos(ang) * 0.09,
-        ny: Math.sin(ang) * 0.16,
-        elevation: 0.02,
-        speed: 0.55 + 0.35 * Math.abs(Math.sin(ang)),
+        x: 0.108 + Math.cos(ang) * 0.015,
+        y: Math.sin(ang * 2) * 0.028,
+        z: Math.sin(ang) * 0.028,
+        speed: 0.18 + 0.12 * Math.abs(Math.sin(ang)),
         active: true,
+        zone: isBehind ? 'behind' : 'lobe',
+        earSide: 1,
+        contactDepth: 0.88,
       });
     }
 
@@ -206,7 +228,7 @@ export function buildDemoLayers(presetIndex = 0): {
     };
   }
 
-  // 配方 1（默认）：日式耳搔馆（梵天绒球 8 字交替拂扫 + 医用棉签近耳柔探）
+  // 配方 1（默认）：日式耳搔馆（梵天绒球 3D 双耳交替拂扫 + 医用棉签精准探入左右耳道）
   const bontenPts: MotionPoint[] = [];
   const bontenDur = 7200;
   for (let i = 0; i <= 180; i++) {
@@ -214,10 +236,10 @@ export function buildDemoLayers(presetIndex = 0): {
     const ang = u * Math.PI * 2;
     bontenPts.push({
       t: u * bontenDur,
-      nx: Math.sin(ang) * 0.5,
-      ny: Math.sin(ang * 2) * 0.15 + Math.cos(ang) * 0.08,
-      elevation: 0.08 * Math.sin(ang * 2),
-      speed: 0.58 + 0.62 * Math.abs(Math.cos(ang)),
+      x: Math.sin(ang) * 0.165,
+      y: Math.sin(ang * 2) * 0.055,
+      z: Math.cos(ang) * 0.065 + 0.02,
+      speed: 0.24 + 0.18 * Math.abs(Math.cos(ang)),
       active: true,
     });
   }
@@ -228,14 +250,14 @@ export function buildDemoLayers(presetIndex = 0): {
     const u = i / 140;
     const ang = u * Math.PI * 2 - Math.PI * 0.5;
     const side = Math.sin(ang);
-    const nx = Math.sign(side || 1) * (0.29 + Math.abs(side) * 0.17);
-    const active = Math.abs(nx) > 0.27;
+    const x = Math.sign(side || 1) * (0.098 + Math.abs(side) * 0.032);
+    const active = Math.abs(x) > 0.09;
     swabPts.push({
       t: u * swabDur,
-      nx,
-      ny: Math.cos(ang) * 0.24,
-      elevation: 0,
-      speed: active ? 0.62 : 0.15,
+      x,
+      y: Math.sin(ang * 2) * 0.018,
+      z: Math.cos(ang) * 0.055,
+      speed: active ? 0.2 : 0.04,
       active,
     });
   }

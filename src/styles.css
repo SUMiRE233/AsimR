@@ -505,6 +505,13 @@ body,
   height: 100%;
   cursor: crosshair;
   touch-action: none;
+  overflow: hidden;
+}
+
+.stage-interactive canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
 }
 
 .stage-svg-layer {
@@ -572,6 +579,48 @@ body,
   font-size: 10px;
   color: var(--text-muted);
   font-family: var(--font-mono);
+}
+
+/* 3D 解剖分区标签与镜头预设栏 */
+.zone-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-subtle);
+  background: rgba(20, 23, 29, 0.72);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.camera-preset-bar {
+  position: absolute;
+  bottom: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border-radius: 999px;
+  background: rgba(13, 15, 18, 0.84);
+  border: 1px solid var(--line-subtle);
+}
+
+.stage-hint-foot {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(13, 15, 18, 0.72);
+  border: 1px solid var(--line-subtle);
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 /* 首次进入温和启动遮罩（仅在未激活 AudioContext 时浮动于底部或中央） */

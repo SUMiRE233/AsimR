@@ -16,7 +16,7 @@ import {
   buildDemoLayers,
   sampleLoopAt,
 } from './looper/MotionLooper';
-import { DummyHeadStage } from './components/DummyHeadStage';
+import { Ku100Stage3D, Pointer3DFrame } from './components/Ku100Stage3D';
 import { EffectsRack } from './components/EffectsRack';
 import { PropDock } from './components/PropDock';
 import { TransportBar } from './components/TransportBar';
@@ -28,7 +28,6 @@ export function App() {
   const [propsList, setPropsList] = useState<PropDefinition[]>(BUILTIN_PROPS);
   const [selectedPropId, setSelectedPropId] = useState<string>(BUILTIN_PROPS[0].id);
   const [effects, setEffects] = useState<EngineEffectsState>(DEFAULT_EFFECTS);
-  const [elevation, setElevation] = useState<number>(0);
   const [hoverMode, setHoverMode] = useState<boolean>(false);
 
   const [layers, setLayers] = useState<MotionLoopLayer[]>([]);
@@ -58,12 +57,10 @@ export function App() {
   const demoIndexRef = useRef<number>(0);
   const loopArmRef = useRef<'idle' | 'armed' | 'recording'>('idle');
   const selectedPropRef = useRef<PropDefinition>(BUILTIN_PROPS[0]);
-  const elevationRef = useRef<number>(0);
   const audioReadyRef = useRef<boolean>(false);
 
   const selectedProp = propsList.find((p) => p.id === selectedPropId) ?? propsList[0];
   selectedPropRef.current = selectedProp;
-  elevationRef.current = elevation;
   loopArmRef.current = loopArmState;
   audioReadyRef.current = audioReady;
 
@@ -74,7 +71,6 @@ export function App() {
     }, 2800);
   }, []);
 
-  // 注册声波涟漪监听
   useEffect(() => {
     audioEngine.setRippleListener((ev) => {
       ripplesRef.current.push(ev);
@@ -85,7 +81,6 @@ export function App() {
     return () => audioEngine.setRippleListener(null);
   }, []);
 
-  // 同步效果参数
   useEffect(() => {
     audioEngine.applyEffects(effects);
   }, [effects]);
@@ -101,15 +96,12 @@ export function App() {
     }
   }, []);
 
-  const handleSelectProp = useCallback(
-    async (propId: string) => {
-      setSelectedPropId(propId);
-      if (audioReadyRef.current) {
-        await audioEngine.ensureVoice(LIVE_VOICE_ID, propId, true, 1.0);
-      }
-    },
-    []
-  );
+  const handleSelectProp = useCallback(async (propId: string) => {
+    setSelectedPropId(propId);
+    if (audioReadyRef.current) {
+      await audioEngine.ensureVoice(LIVE_VOICE_ID, propId, true, 1.0);
+    }
+  }, []);
 
   const handleChangeEffects = useCallback((patch: Partial<EngineEffectsState>) => {
     setEffects((prev) => ({ ...prev, ...patch }));
@@ -157,7 +149,7 @@ export function App() {
     setLayers(next);
     setLoopArmState('idle');
     void audioEngine.ensureVoice(layer.id, layer.propId, false, layer.volume);
-    showToast(`已锁定轨迹循环：${prop.name} (${(dur / 1000).toFixed(1)}s)`);
+    showToast(`已锁定 3D 轨迹循环：${prop.name} (${(dur / 1000).toFixed(1)}s)`);
   }, [showToast]);
 
   const handleToggleArmLoop = useCallback(async () => {
@@ -181,7 +173,6 @@ export function App() {
 
   const handleLoadDemoPreset = useCallback(async () => {
     try {
-      // 先立即载入轨迹 UI，避免首次等待 AudioContext 预加载导致按钮看似无响应
       for (const old of layersRef.current) {
         audioEngine.destroyVoice(old.id);
       }
@@ -219,7 +210,7 @@ export function App() {
     setLayers(next);
   }, []);
 
-  // 主 60fps 调度循环：驱动多轨 Motion Looper + 读取双耳电平
+  // 主 60fps 调度循环：驱动多轨 3D Motion Looper + 读取双耳电平
   useEffect(() => {
     let rafId = 0;
     let lastTs = performance.now();
@@ -236,11 +227,14 @@ export function App() {
           const pt = sampleLoopAt(layer.points, layer.cursorMs, layer.durationMs);
           layer.currentPoint = pt;
           audioEngine.updateVoice(layer.id, {
-            nx: pt.nx,
-            ny: pt.ny,
-            elevation: pt.elevation,
+            x: pt.x,
+            y: pt.y,
+            z: pt.z,
             speed: pt.speed,
             active: pt.active,
+            zone: pt.zone,
+            earSide: pt.earSide,
+            contactDepth: pt.contactDepth,
           });
         }
 
@@ -264,31 +258,38 @@ export function App() {
   }, []);
 
   const handlePointerFrame = useCallback(
-    (nx: number, ny: number, speed: number, active: boolean) => {
+    (frame: Pointer3DFrame) => {
       if (!audioReadyRef.current) return;
-      audioEngine.updateVoice(LIVE_VOICE_ID, {
-        nx,
-        ny,
-        elevation: elevationRef.current,
-        speed,
-        active,
-      });
+      audioEngine.updateVoice(LIVE_VOICE_ID, frame);
 
-      if (loopArmRef.current === 'armed' && active) {
+      if (loopArmRef.current === 'armed' && frame.active) {
         recStartTsRef.current = performance.now();
         recPointsRef.current = [
-          { t: 0, nx, ny, elevation: elevationRef.current, speed, active },
+          {
+            t: 0,
+            x: frame.x,
+            y: frame.y,
+            z: frame.z,
+            speed: frame.speed,
+            active: frame.active,
+            zone: frame.zone,
+            earSide: frame.earSide,
+            contactDepth: frame.contactDepth,
+          },
         ];
         setLoopArmState('recording');
       } else if (loopArmRef.current === 'recording') {
         const t = performance.now() - recStartTsRef.current;
         recPointsRef.current.push({
           t,
-          nx,
-          ny,
-          elevation: elevationRef.current,
-          speed,
-          active,
+          x: frame.x,
+          y: frame.y,
+          z: frame.z,
+          speed: frame.speed,
+          active: frame.active,
+          zone: frame.zone,
+          earSide: frame.earSide,
+          contactDepth: frame.contactDepth,
         });
         if (t >= 18000) {
           finishLoopRecording();
@@ -299,7 +300,7 @@ export function App() {
   );
 
   const handlePointerClickImpulse = useCallback(
-    (nx: number, ny: number) => {
+    (frame: Pointer3DFrame) => {
       if (!audioEngine.isReady) {
         void handleStartAudio();
       }
@@ -310,13 +311,7 @@ export function App() {
         p.mode === 'resonance_fork' ||
         p.mode === 'hybrid_earpick'
       ) {
-        void audioEngine.triggerVoiceImpulse(LIVE_VOICE_ID, p.id, {
-          nx,
-          ny,
-          elevation: elevationRef.current,
-          speed: 0.8,
-          active: true,
-        });
+        void audioEngine.triggerVoiceImpulse(LIVE_VOICE_ID, p.id, frame);
       }
     },
     [handleStartAudio]
@@ -346,7 +341,7 @@ export function App() {
     }
   }, [handleStartAudio, lastWav, showToast]);
 
-  // 键盘快捷键：Q 左耳捂耳 / E 右耳捂耳 / Space 轨迹循环录制 / M 一键静音
+  // 快捷键：Q 左耳捂耳 / E 右耳捂耳 / Space 录轨迹 / M 静音
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
@@ -367,14 +362,13 @@ export function App() {
 
   return (
     <div className="app-shell">
-      {/* 顶栏 */}
       <header className="topbar">
         <div className="brand">
           <div className="brand-mark">
             <Mic size={14} />
           </div>
           <span className="brand-title">AsimR</span>
-          <span className="brand-sub">Binaural Studio</span>
+          <span className="brand-sub">3D Binaural Studio</span>
         </div>
 
         <div className="topbar-center">
@@ -384,24 +378,29 @@ export function App() {
               {isRecordingWav
                 ? 'REC · 48kHz / 24-bit WAV'
                 : audioReady
-                ? 'ENGINE LIVE · HRTF'
+                ? 'ENGINE LIVE · 3D HRTF / L1'
                 : 'STANDBY · 点击舞台激活'}
             </span>
           </div>
-          {toast && (
-            <div style={{ fontSize: 12, color: 'var(--amber)' }}>{toast}</div>
-          )}
+          {toast && <div style={{ fontSize: 12, color: 'var(--amber)' }}>{toast}</div>}
         </div>
 
         <div className="topbar-actions">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, color: 'var(--text-muted)' }}>
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              fontSize: 11,
+              color: 'var(--text-muted)',
+            }}
+          >
             <Headphones size={13} />
             建议佩戴立体声耳机
           </span>
         </div>
       </header>
 
-      {/* 三栏主工作台 */}
       <div className="workspace-grid">
         <PropDock
           propsList={propsList}
@@ -410,10 +409,9 @@ export function App() {
           onImportCustomAudio={handleImportCustomAudio}
         />
 
-        <DummyHeadStage
+        <Ku100Stage3D
           audioReady={audioReady}
           selectedProp={selectedProp}
-          elevation={elevation}
           hoverMode={hoverMode}
           cupLeft={effects.cupLeft}
           cupRight={effects.cupRight}
@@ -427,20 +425,11 @@ export function App() {
           onToggleCupRight={() => setEffects((prev) => ({ ...prev, cupRight: !prev.cupRight }))}
           onPointerFrame={handlePointerFrame}
           onPointerClickImpulse={handlePointerClickImpulse}
-          onWheelElevation={(deltaY) => {
-            setElevation((prev) => Math.max(-1, Math.min(1, prev + (deltaY > 0 ? -0.08 : 0.08))));
-          }}
         />
 
-        <EffectsRack
-          effects={effects}
-          elevation={elevation}
-          onChangeEffects={handleChangeEffects}
-          onChangeElevation={setElevation}
-        />
+        <EffectsRack effects={effects} onChangeEffects={handleChangeEffects} />
       </div>
 
-      {/* 底部电平、Motion Looper 与无损 WAV 内录栏 */}
       <TransportBar
         meterL={meterDisplay.l}
         meterR={meterDisplay.r}

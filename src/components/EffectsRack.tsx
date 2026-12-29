@@ -5,35 +5,48 @@ import { AMBIENCE_OPTIONS } from '../audio/propCatalog';
 
 interface EffectsRackProps {
   effects: EngineEffectsState;
-  elevation: number;
   onChangeEffects: (patch: Partial<EngineEffectsState>) => void;
-  onChangeElevation: (val: number) => void;
 }
 
 export const EffectsRack: React.FC<EffectsRackProps> = ({
   effects,
-  elevation,
   onChangeEffects,
-  onChangeElevation,
 }) => {
-  const elevText =
-    elevation > 0.2 ? '头顶上方' : elevation < -0.2 ? '颈侧下方' : '耳道平齐';
-
   return (
     <aside className="side-panel right">
       <div className="panel-header">
         <span className="panel-title">人头麦声学链 · DSP</span>
         <span className="tabular" style={{ fontSize: 10, color: 'var(--sage)' }}>
-          HRTF · 48kHz
+          3D HRTF · 48kHz
         </span>
       </div>
 
       <div className="panel-scroll">
-        {/* 近讲与空间高度 */}
+        {/* 近讲与 L1 硅胶耳廓分区声学 */}
         <section className="rack-section">
           <div className="rack-header">
-            <span className="rack-title">近讲效应与高度</span>
-            <span className="rack-sub">Proximity</span>
+            <span className="rack-title">近讲与耳廓声学</span>
+            <span className="rack-sub">Pinna L1</span>
+          </div>
+
+          <div className="slider-row">
+            <div className="slider-label-row">
+              <span>L1 耳廓分区塑形 (Pinna)</span>
+              <span className="slider-val tabular">
+                {Math.round(effects.pinnaZoneStrength * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              className="asim-slider"
+              min={0}
+              max={1}
+              step={0.01}
+              value={effects.pinnaZoneStrength}
+              onChange={(e) =>
+                onChangeEffects({ pinnaZoneStrength: parseFloat(e.target.value) })
+              }
+            />
           </div>
 
           <div className="slider-row">
@@ -76,23 +89,8 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
             />
           </div>
 
-          <div className="slider-row">
-            <div className="slider-label-row">
-              <span>道具高度角 (Elevation)</span>
-              <span className="slider-val tabular">
-                {elevText} ({elevation >= 0 ? '+' : ''}
-                {Math.round(elevation * 45)}°)
-              </span>
-            </div>
-            <input
-              type="range"
-              className="asim-slider"
-              min={-1}
-              max={1}
-              step={0.02}
-              value={elevation}
-              onChange={(e) => onChangeElevation(parseFloat(e.target.value))}
-            />
+          <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.42 }}>
+            高度已由 3D 坐标实时决定：旋转至侧视或耳特写，直接上下拖即可贴耳刮擦耳轮、耳背、耳甲腔、耳屏、耳垂与耳道。
           </div>
         </section>
 

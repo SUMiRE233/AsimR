@@ -1,18 +1,28 @@
 import { AmbienceType, BUILTIN_PROPS, PropDefinition } from './propCatalog';
+import {
+  EAR_CANAL_X,
+  PINNA_ZONE_DSP,
+  PinnaZone,
+  inferPinnaZoneFrom3D,
+} from './pinnaZones';
 import { WavEncodeResult, encodeStereoWav } from './wavEncoder';
 
 export interface SpatialFrame {
-  nx: number;       // 舞台归一化 X ∈ [-1, 1]，负为左耳，正为右耳
-  ny: number;       // 舞台归一化 Y ∈ [-1, 1]，负为额前，正为脑后
-  elevation: number; // 高度归一化 ∈ [-1, 1]，-1 颈侧，0 耳道平齐，1 头顶
-  speed: number;    // 移动速度（归一化坐标 / 秒）
-  active: boolean;  // 是否处于按住/悬停激活态
+  x: number;           // 3D 右手坐标系米制 X（-X 左耳，+X 右耳）
+  y: number;           // 3D 右手坐标系米制 Y（+Y 头顶，-Y 颈侧）
+  z: number;           // 3D 右手坐标系米制 Z（-Z 额前人脸，+Z 后脑）
+  speed: number;       // 3D 移动速度（米 / 秒，或归一化标定）
+  active: boolean;     // 是否处于按住/悬停激活态
+  zone?: PinnaZone;    // 若由 3D 射线明确命中硅胶耳分区则直传
+  earSide?: -1 | 1;
+  contactDepth?: number; // 0..1 表面贴合深度
 }
 
 export interface EngineEffectsState {
   masterVolume: number;       // 0..1.2
   proximityStrength: number;  // 0..1
   inEarStrength: number;      // 0..1 入耳直耦深度
+  pinnaZoneStrength: number;  // 0..1 L1 硅胶耳 5 分区声学塑形强度
   delayEnabled: boolean;
   delayTimeMs: number;        // 80..650
   delayFeedback: number;      // 0..0.72
@@ -34,17 +44,33 @@ export interface MeterSnapshot {
 }
 
 export interface RippleEvent {
-  nx: number;
-  ny: number;
+  x: number;
+  y: number;
+  z: number;
   color: string;
   intensity: number;
   kind: 'impulse' | 'grain' | 'brush';
+}
+
+export interface ListenerSpaceEval {
+  hrtfX: number;
+  hrtfY: number;
+  hrtfZ: number;
+  minEarDistMeters: number;
+  proxFactor: number;
+  inEarDepth: number;
+  contactDepth: number;
+  zone: PinnaZone;
+  earSide: -1 | 1;
+  azimuthDeg: number;
+  elevationDeg: number;
 }
 
 export const DEFAULT_EFFECTS: EngineEffectsState = {
   masterVolume: 0.82,
   proximityStrength: 0.85,
   inEarStrength: 0.95,
+  pinnaZoneStrength: 1.0,
   delayEnabled: true,
   delayTimeMs: 260,
   delayFeedback: 0.38,
@@ -55,11 +81,6 @@ export const DEFAULT_EFFECTS: EngineEffectsState = {
   ambienceVolume: 0.24,
   muted: false,
 };
-
-// 舞台坐标耳道参考位置（精确对齐 680x680 SVG 中 x = ±101 的左右黄铜拾音振膜圆心）
-export const EAR_CANAL_NX = 0.3174;
-export const LEFT_EAR_POS = { nx: -EAR_CANAL_NX, ny: 0.0 };
-export const RIGHT_EAR_POS = { nx: EAR_CANAL_NX, ny: 0.0 };
 
 /**
  * 兼容本地根路径 `/` 与 GitHub Pages 子路径 `/AsimR/` 的静态资源地址解析。
@@ -78,6 +99,100 @@ export function resolvePublicAssetUrl(url: string): string {
   const normalizedBase = base.endsWith('/') ? base : `${base}/`;
   const cleanRel = url.startsWith('/') ? url.slice(1) : url;
   return `${normalizedBase}${cleanRel}`;
+}
+
+/**
+ * 预生成柔和双曲正切软饱和曲线，供硅胶结构传导层模拟固体摩擦的温润低频谐波。
+ */
+function createSoftSaturationCurve(amount = 1.6): Float32Array<ArrayBuffer> {
+  const n = 512;
+  const buf = new ArrayBuffer(n * 4);
+  const curve = new Float32Array(buf);
+  const denom = Math.tanh(amount);
+  for (let i = 0; i < n; i++) {
+    const x = (i * 2) / (n - 1) - 1;
+    curve[i] = Math.tanh(x * amount) / denom;
+  }
+  return curve;
+}
+
+const STRUCT_CURVE = createSoftSaturationCurve(1.6);
+
+/**
+ * 基于真实 3D 米制坐标计算耳距、方位角、俯仰角、L1 耳廓分区与防穿模 HRTF 坐标。
+ * 坐标系与 Three.js 1:1 统一：+X 右耳、+Y 头顶、-Z 额前、+Z 后脑。
+ */
+export function evaluate3DListenerSpace(frame: {
+  x: number;
+  y: number;
+  z: number;
+  zone?: PinnaZone;
+  earSide?: -1 | 1;
+  contactDepth?: number;
+}): ListenerSpaceEval {
+  const { x, y, z } = frame;
+  const dL = Math.hypot(x + EAR_CANAL_X, y, z);
+  const dR = Math.hypot(x - EAR_CANAL_X, y, z);
+  const minEarDistMeters = Math.min(dL, dR);
+
+  const inferred = inferPinnaZoneFrom3D(x, y, z);
+  const zone: PinnaZone = frame.zone ?? inferred.zone;
+  const earSide: -1 | 1 = frame.earSide ?? (dL <= dR ? -1 : 1);
+  const contactDepth =
+    frame.zone !== undefined && frame.zone !== 'air'
+      ? Math.max(0, Math.min(1, frame.contactDepth ?? 1.0))
+      : inferred.contactDepth;
+
+  const inEarDepth =
+    zone === 'canal'
+      ? Math.max(0.88, contactDepth)
+      : zone === 'tragus'
+      ? Math.max(inferred.inEarDepth, 0.36 * contactDepth)
+      : zone === 'concha'
+      ? Math.max(inferred.inEarDepth, 0.48 * contactDepth)
+      : inferred.inEarDepth;
+
+  // 仅对送入远场 HRTF PannerNode 的坐标做头颅椭球外表面夹紧，避免穿入 (0,0,0) 相位突变
+  let hrtfX = x;
+  let hrtfY = y;
+  let hrtfZ = z;
+  const rx = 0.092;
+  const ry = 0.112;
+  const rz = 0.106;
+  const ellip =
+    (hrtfX * hrtfX) / (rx * rx) +
+    (hrtfY * hrtfY) / (ry * ry) +
+    (hrtfZ * hrtfZ) / (rz * rz);
+  if (ellip < 1.0 && ellip > 1e-6) {
+    const scale = 1.0 / Math.sqrt(ellip);
+    hrtfX *= scale;
+    hrtfY *= scale;
+    hrtfZ *= scale;
+  } else if (ellip <= 1e-6) {
+    hrtfZ = -rz;
+  }
+
+  const proxFactor = Math.max(
+    inEarDepth,
+    contactDepth * 0.85,
+    Math.max(0, Math.min(1, (0.14 - minEarDistMeters) / 0.12))
+  );
+  const azimuthDeg = (Math.atan2(x, -z) * 180) / Math.PI;
+  const elevationDeg = (Math.atan2(y, Math.max(1e-4, Math.hypot(x, z))) * 180) / Math.PI;
+
+  return {
+    hrtfX,
+    hrtfY,
+    hrtfZ,
+    minEarDistMeters,
+    proxFactor,
+    inEarDepth,
+    contactDepth,
+    zone,
+    earSide,
+    azimuthDeg,
+    elevationDeg,
+  };
 }
 
 interface EarCupChain {
@@ -99,16 +214,27 @@ interface VoiceChannel {
   panner: PannerNode;
   hrtfGain: GainNode;
   voiceDelaySend: GainNode;
-  // Path B: 近场耳道直耦通路（半闭管腔体塑形 + >42dB 单侧声道隔离）
-  inEarOccludeLP: BiquadFilterNode;
-  inEarTympanicShelf: BiquadFilterNode;
-  inEarCanalPeak: BiquadFilterNode;
+  // Path B: 近场 L1 硅胶耳气导 + 结构传导双层直耦通路
+  airHP: BiquadFilterNode;
+  airLP: BiquadFilterNode;
+  cavityPeak: BiquadFilterNode;
+  pinnaNotch: BiquadFilterNode;
+  tympanicShelf: BiquadFilterNode;
+  airLayerGain: GainNode;
+
+  structBP: BiquadFilterNode;
+  structDrive: WaveShaperNode;
+  structLayerGain: GainNode;
+
+  directBus: GainNode;
   inEarGainL: GainNode;
   inEarGainR: GainNode;
   inEarMerger: ChannelMergerNode;
+
   loopSource: AudioBufferSourceNode | null;
-  lastNx: number;
-  lastNy: number;
+  lastX: number;
+  lastY: number;
+  lastZ: number;
   accumDist: number;
   lastMoveTime: number;
   lastGrainTime: number;
@@ -117,66 +243,8 @@ interface VoiceChannel {
   volumeScale: number;
   currentProx: number;
   currentInEar: number;
+  currentZone: PinnaZone;
   isLive: boolean;
-}
-
-/**
- * 将舞台归一化坐标映射到 Web Audio 3D 米制坐标，
- * 并计算精准的「入耳深度 (inEarDepth)」与耳道口距离。
- * 注意：仅对送入远场 HRTF PannerNode 的坐标做椭球防穿模夹紧；
- * 物理耳距与入耳深度基于未夹紧的真实位置计算，使道具可直接“探入”左右黄铜胶囊中心。
- */
-export function stageToListenerMeters(nx: number, ny: number, elevation: number): {
-  x: number;
-  y: number;
-  z: number;
-  minEarDistMeters: number;
-  proxFactor: number;
-  inEarDepth: number;
-  earSide: -1 | 1;
-  azimuthDeg: number;
-} {
-  const rawX = nx * 0.32;
-  const rawZ = ny * 0.32;
-  const rawY = elevation * 0.24;
-
-  // 左/右耳道口米制坐标恰好对齐 nx = ±0.3174, ny = 0, elevation = 0 -> 0.0 cm
-  const earOffsetX = 0.1015;
-  const dL = Math.hypot(rawX + earOffsetX, rawY, rawZ);
-  const dR = Math.hypot(rawX - earOffsetX, rawY, rawZ);
-  const minEarDistMeters = Math.min(dL, dR);
-  const earSide: -1 | 1 = rawX < 0 ? -1 : 1;
-
-  // 倾角对准门限：拉平倾角时才可对准耳道口深入
-  const elevAlign = Math.max(0, 1 - Math.abs(elevation) * 1.45);
-  const dNormL = Math.hypot(nx + EAR_CANAL_NX, ny * 0.85);
-  const dNormR = Math.hypot(nx - EAR_CANAL_NX, ny * 0.85);
-  const dNormMin = Math.min(dNormL, dNormR);
-
-  const rawInEar = Math.max(0, Math.min(1, (0.145 - dNormMin) / 0.123)) * elevAlign;
-  const inEarDepth = rawInEar * rawInEar * (3 - 2 * rawInEar);
-
-  // 头颅声学障板椭球外表面夹紧（仅作用于远场 HRTF，避免穿模进 (0,0,0) 相位突变）
-  let x = rawX;
-  let z = rawZ;
-  let y = rawY;
-  const rx = 0.095;
-  const ry = 0.115;
-  const rz = 0.11;
-  const ellip = (x * x) / (rx * rx) + (y * y) / (ry * ry) + (z * z) / (rz * rz);
-  if (ellip < 1.0 && ellip > 1e-6) {
-    const scale = 1.0 / Math.sqrt(ellip);
-    x *= scale;
-    y *= scale;
-    z *= scale;
-  } else if (ellip <= 1e-6) {
-    z = -rz;
-  }
-
-  const proxFactor = Math.max(inEarDepth, Math.max(0, Math.min(1, (0.13 - minEarDistMeters) / 0.115)));
-  const azimuthDeg = (Math.atan2(x, -z) * 180) / Math.PI;
-
-  return { x, y, z, minEarDistMeters, proxFactor, inEarDepth, earSide, azimuthDeg };
 }
 
 export class AudioEngine {
@@ -200,6 +268,7 @@ export class AudioEngine {
   private ambienceGain: GainNode | null = null;
   private ambienceSource: AudioBufferSourceNode | null = null;
   private preampBuffer: AudioBuffer | null = null;
+  private currentAmbienceType: AmbienceType = 'off';
 
   private cupLeftChain: EarCupChain | null = null;
   private cupRightChain: EarCupChain | null = null;
@@ -250,7 +319,7 @@ export class AudioEngine {
   }
 
   public get recordedByteEstimate(): number {
-    return 44 + this.recSampleCount * 6; // stereo 24-bit
+    return 44 + this.recSampleCount * 6;
   }
 
   public get recordingActive(): boolean {
@@ -277,7 +346,6 @@ export class AudioEngine {
       return;
     }
     if (this.isInitializing) {
-      // 等待正在进行的初始化完成，避免并发调用提前返回导致后续 ensureVoice 看到 ready=false
       while (this.isInitializing) {
         await new Promise((r) => setTimeout(r, 25));
       }
@@ -286,11 +354,13 @@ export class AudioEngine {
     this.isInitializing = true;
 
     try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
       this.ctx = ctx;
 
-      // Listener 朝向 -Z（画面上方额前），头顶朝 +Y
+      // Listener 朝向 -Z（额前人脸），头顶朝 +Y，右耳朝 +X
       const listener = ctx.listener;
       if (listener.positionX) {
         listener.positionX.value = 0;
@@ -310,7 +380,6 @@ export class AudioEngine {
       this.buildMasterGraph(ctx);
       this.applyEffects(this.effects);
 
-      // 预加载 AudioWorklet 无损录音节点
       if (ctx.audioWorklet) {
         try {
           await ctx.audioWorklet.addModule(resolvePublicAssetUrl('/worklets/pcm-recorder-worklet.js'));
@@ -333,7 +402,6 @@ export class AudioEngine {
       await ctx.resume();
       this.ready = true;
 
-      // 后台并行预加载常用采样池，避免首次拖动卡顿
       void this.preloadAllBuiltin();
       void this.updateAmbienceSource();
     } catch (err) {
@@ -353,7 +421,7 @@ export class AudioEngine {
     const dryGain = ctx.createGain();
     dryGain.gain.value = 1.0;
 
-    // Stereo Ping-Pong Delay 回路：L -> delayL -> filterL -> delayR -> filterR -> delayL
+    // Stereo Ping-Pong Delay 回路
     const delaySendGain = ctx.createGain();
     const delayL = ctx.createDelay(1.5);
     const delayR = ctx.createDelay(1.5);
@@ -373,7 +441,6 @@ export class AudioEngine {
     delayAnalyserL.fftSize = 256;
     delayAnalyserR.fftSize = 256;
 
-    // 把延迟总线信号混缩送入乒乓首端（每个声部入耳时自动闪避 voiceDelaySend）
     const monoSend = ctx.createGain();
     monoSend.gain.value = 0.72;
     propDryBus.connect(dryGain);
@@ -394,17 +461,15 @@ export class AudioEngine {
     delayFilterR.connect(delayAnalyserR);
     delayMerger.connect(delayWetGain);
 
-    // 环境铺底 / 3Dio 模拟底噪总线
     const ambienceGain = ctx.createGain();
     ambienceGain.gain.value = 0.0;
 
-    // 捂耳效应（Ear Cupping L / R）前汇总
     const preCupBus = ctx.createGain();
     dryGain.connect(preCupBus);
     delayWetGain.connect(preCupBus);
     ambienceGain.connect(preCupBus);
 
-    // 独立左/右耳通道处理
+    // 独立左右耳捂耳通道
     const splitter = ctx.createChannelSplitter(2);
     const merger = ctx.createChannelMerger(2);
     preCupBus.connect(splitter);
@@ -418,7 +483,6 @@ export class AudioEngine {
     this.cupLeftChain.outputGain.connect(merger, 0, 0);
     this.cupRightChain.outputGain.connect(merger, 0, 1);
 
-    // 主音量 + 柔和护耳 Limiter（防止戴耳机突然爆音）
     const masterGain = ctx.createGain();
     masterGain.gain.value = this.effects.masterVolume;
 
@@ -433,7 +497,6 @@ export class AudioEngine {
     masterGain.connect(limiter);
     limiter.connect(ctx.destination);
 
-    // 左右耳独立实时电平分析
     const meterSplit = ctx.createChannelSplitter(2);
     const analyserL = ctx.createAnalyser();
     const analyserR = ctx.createAnalyser();
@@ -478,7 +541,6 @@ export class AudioEngine {
     const outputGain = ctx.createGain();
     outputGain.gain.value = 1.0;
 
-    // 捂住耳朵时伴随极微弱的手掌贴耳次低频腔体共鸣（约 -38dB）
     const palmSrc = ctx.createBufferSource();
     palmSrc.buffer = palmNoiseBuf;
     palmSrc.loop = true;
@@ -517,7 +579,6 @@ export class AudioEngine {
     const buf = ctx.createBuffer(2, len, ctx.sampleRate);
     for (let ch = 0; ch < 2; ch++) {
       const data = buf.getChannelData(ch);
-      // 模拟 3Dio 话放温暖柔和的微弱模拟底噪（略带粉红倾向）
       let b0 = 0;
       let b1 = 0;
       let b2 = 0;
@@ -533,7 +594,6 @@ export class AudioEngine {
   }
 
   private async preloadAllBuiltin(): Promise<void> {
-    // 延迟 1500ms 启动后台渐进预热，优先把公网带宽让给当前选中道具或刚触发的演示预设
     await new Promise((r) => setTimeout(r, 1500));
     const urls = new Set<string>();
     for (const p of BUILTIN_PROPS) {
@@ -595,7 +655,7 @@ export class AudioEngine {
       category: 'custom',
       mode,
       color: '#cf92a3',
-      description: `本地导入文件（${(decoded.duration).toFixed(1)}s · ${decoded.sampleRate}Hz）。`,
+      description: `本地导入文件（${decoded.duration.toFixed(1)}s · ${decoded.sampleRate}Hz）。`,
       icon: 'custom',
       loopUrl: mode === 'continuous_friction' ? pseudoUrl : undefined,
       sliceUrls: mode === 'distance_tap' ? [pseudoUrl] : undefined,
@@ -632,17 +692,18 @@ export class AudioEngine {
     this.delaySendGain?.gain.setTargetAtTime(next.delayEnabled ? 1.0 : 0, now, tau);
     this.delayWetGain?.gain.setTargetAtTime(next.delayEnabled ? next.delayMix : 0, now, tau);
 
-    // 独立左右耳捂耳耳压效应（Ear Cupping）
     this.applyCupChain(this.cupLeftChain, next.cupLeft, now);
     this.applyCupChain(this.cupRightChain, next.cupRight, now);
 
-    // 更新环境声音量与源
-    const ambTarget = next.ambienceType === 'off' ? 0 : next.ambienceType === 'preamp' ? next.ambienceVolume * 0.22 : next.ambienceVolume * 0.65;
+    const ambTarget =
+      next.ambienceType === 'off'
+        ? 0
+        : next.ambienceType === 'preamp'
+        ? next.ambienceVolume * 0.22
+        : next.ambienceVolume * 0.65;
     this.ambienceGain?.gain.setTargetAtTime(ambTarget, now, 0.08);
     void this.updateAmbienceSource();
   }
-
-  private currentAmbienceType: AmbienceType = 'off';
 
   private async updateAmbienceSource(): Promise<void> {
     if (!this.ctx || !this.ambienceGain) return;
@@ -655,7 +716,7 @@ export class AudioEngine {
         this.ambienceSource.stop();
         this.ambienceSource.disconnect();
       } catch {
-        // ignore already stopped
+        // ignore
       }
       this.ambienceSource = null;
     }
@@ -699,7 +760,12 @@ export class AudioEngine {
     }
   }
 
-  public async ensureVoice(voiceId: string, propId: string, isLive = false, volumeScale = 1.0): Promise<VoiceChannel | null> {
+  public async ensureVoice(
+    voiceId: string,
+    propId: string,
+    isLive = false,
+    volumeScale = 1.0
+  ): Promise<VoiceChannel | null> {
     if (!this.ready) await this.ensureStarted();
     const ctx = this.ctx;
     const dryBus = this.propDryBus;
@@ -756,22 +822,52 @@ export class AudioEngine {
     const voiceDelaySend = ctx.createGain();
     voiceDelaySend.gain.value = 1.0;
 
-    // Path B: 近场耳道直耦通路（半闭管腔体塑形 + 单侧振膜高隔离直通）
-    const inEarOccludeLP = ctx.createBiquadFilter();
-    inEarOccludeLP.type = 'lowpass';
-    inEarOccludeLP.frequency.value = 16000;
-    inEarOccludeLP.Q.value = 0.8;
+    // Path B: 近场 L1 硅胶耳「气导 + 硅胶结构传导」双层直耦通路
+    const airHP = ctx.createBiquadFilter();
+    airHP.type = 'highpass';
+    airHP.frequency.value = 25;
+    airHP.Q.value = 0.7;
 
-    const inEarTympanicShelf = ctx.createBiquadFilter();
-    inEarTympanicShelf.type = 'lowshelf';
-    inEarTympanicShelf.frequency.value = 115;
-    inEarTympanicShelf.gain.value = 0;
+    const airLP = ctx.createBiquadFilter();
+    airLP.type = 'lowpass';
+    airLP.frequency.value = 18000;
+    airLP.Q.value = 0.8;
 
-    const inEarCanalPeak = ctx.createBiquadFilter();
-    inEarCanalPeak.type = 'peaking';
-    inEarCanalPeak.frequency.value = 2600;
-    inEarCanalPeak.Q.value = 1.6;
-    inEarCanalPeak.gain.value = 0;
+    const cavityPeak = ctx.createBiquadFilter();
+    cavityPeak.type = 'peaking';
+    cavityPeak.frequency.value = 2600;
+    cavityPeak.Q.value = 1.6;
+    cavityPeak.gain.value = 0;
+
+    const pinnaNotch = ctx.createBiquadFilter();
+    pinnaNotch.type = 'notch';
+    pinnaNotch.frequency.value = 7600;
+    pinnaNotch.Q.value = 3.0;
+    pinnaNotch.gain.value = 0;
+
+    const tympanicShelf = ctx.createBiquadFilter();
+    tympanicShelf.type = 'lowshelf';
+    tympanicShelf.frequency.value = 115;
+    tympanicShelf.gain.value = 0;
+
+    const airLayerGain = ctx.createGain();
+    airLayerGain.gain.value = 1.0;
+
+    // 硅胶结构传导层：165Hz 固体传导带通 + 温和软饱和
+    const structBP = ctx.createBiquadFilter();
+    structBP.type = 'bandpass';
+    structBP.frequency.value = 165;
+    structBP.Q.value = 1.15;
+
+    const structDrive = ctx.createWaveShaper();
+    structDrive.curve = STRUCT_CURVE;
+    structDrive.oversample = 'none';
+
+    const structLayerGain = ctx.createGain();
+    structLayerGain.gain.value = 0.0;
+
+    const directBus = ctx.createGain();
+    directBus.gain.value = 1.0;
 
     const inEarGainL = ctx.createGain();
     inEarGainL.gain.value = 0;
@@ -779,6 +875,7 @@ export class AudioEngine {
     inEarGainR.gain.value = 0;
     const inEarMerger = ctx.createChannelMerger(2);
 
+    // 基础前级链路
     loopGain.connect(filter);
     filter.connect(inputGain);
     inputGain.connect(proxLow);
@@ -791,12 +888,24 @@ export class AudioEngine {
     hrtfGain.connect(voiceDelaySend);
     voiceDelaySend.connect(delayBus);
 
-    // 连接 Path B
-    proxAir.connect(inEarOccludeLP);
-    inEarOccludeLP.connect(inEarTympanicShelf);
-    inEarTympanicShelf.connect(inEarCanalPeak);
-    inEarCanalPeak.connect(inEarGainL);
-    inEarCanalPeak.connect(inEarGainR);
+    // 连接 Path B 气导层
+    proxAir.connect(airHP);
+    airHP.connect(airLP);
+    airLP.connect(cavityPeak);
+    cavityPeak.connect(pinnaNotch);
+    pinnaNotch.connect(tympanicShelf);
+    tympanicShelf.connect(airLayerGain);
+    airLayerGain.connect(directBus);
+
+    // 连接 Path B 结构传导层
+    proxAir.connect(structBP);
+    structBP.connect(structDrive);
+    structDrive.connect(structLayerGain);
+    structLayerGain.connect(directBus);
+
+    // 单侧高隔离输出合并
+    directBus.connect(inEarGainL);
+    directBus.connect(inEarGainR);
     inEarGainL.connect(inEarMerger, 0, 0);
     inEarGainR.connect(inEarMerger, 0, 1);
     inEarMerger.connect(dryBus);
@@ -812,15 +921,23 @@ export class AudioEngine {
       panner,
       hrtfGain,
       voiceDelaySend,
-      inEarOccludeLP,
-      inEarTympanicShelf,
-      inEarCanalPeak,
+      airHP,
+      airLP,
+      cavityPeak,
+      pinnaNotch,
+      tympanicShelf,
+      airLayerGain,
+      structBP,
+      structDrive,
+      structLayerGain,
+      directBus,
       inEarGainL,
       inEarGainR,
       inEarMerger,
       loopSource: null,
-      lastNx: 0,
-      lastNy: -0.6,
+      lastX: 0,
+      lastY: 0,
+      lastZ: -0.2,
       accumDist: 0,
       lastMoveTime: 0,
       lastGrainTime: 0,
@@ -829,6 +946,7 @@ export class AudioEngine {
       volumeScale,
       currentProx: 0,
       currentInEar: 0,
+      currentZone: 'air',
       isLive,
     };
 
@@ -840,7 +958,6 @@ export class AudioEngine {
         const src = this.ctx.createBufferSource();
         src.buffer = buf;
         src.loop = true;
-        // 避免不同轨道同起点造成梳状滤波
         src.start(0, Math.random() * Math.max(0.1, buf.duration - 0.1));
         src.connect(loopGain);
         voice.loopSource = src;
@@ -878,9 +995,16 @@ export class AudioEngine {
       v.panner.disconnect();
       v.hrtfGain.disconnect();
       v.voiceDelaySend.disconnect();
-      v.inEarOccludeLP.disconnect();
-      v.inEarTympanicShelf.disconnect();
-      v.inEarCanalPeak.disconnect();
+      v.airHP.disconnect();
+      v.airLP.disconnect();
+      v.cavityPeak.disconnect();
+      v.pinnaNotch.disconnect();
+      v.tympanicShelf.disconnect();
+      v.airLayerGain.disconnect();
+      v.structBP.disconnect();
+      v.structDrive.disconnect();
+      v.structLayerGain.disconnect();
+      v.directBus.disconnect();
       v.inEarGainL.disconnect();
       v.inEarGainR.disconnect();
       v.inEarMerger.disconnect();
@@ -895,50 +1019,98 @@ export class AudioEngine {
     v.loopGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.055);
   }
 
-  private applySpatialRouting(v: VoiceChannel, frame: SpatialFrame, now: number): {
-    proxAmp: number;
-    inEarApplied: number;
-  } {
-    const coords = stageToListenerMeters(frame.nx, frame.ny, frame.elevation);
-    v.panner.positionX.setTargetAtTime(coords.x, now, 0.014);
-    v.panner.positionY.setTargetAtTime(coords.y, now, 0.014);
-    v.panner.positionZ.setTargetAtTime(coords.z, now, 0.014);
+  private applySpatialRouting(
+    v: VoiceChannel,
+    frame: SpatialFrame,
+    now: number
+  ): { proxAmp: number; inEarApplied: number; evalSpace: ListenerSpaceEval } {
+    const ev = evaluate3DListenerSpace(frame);
+    v.panner.positionX.setTargetAtTime(ev.hrtfX, now, 0.014);
+    v.panner.positionY.setTargetAtTime(ev.hrtfY, now, 0.014);
+    v.panner.positionZ.setTargetAtTime(ev.hrtfZ, now, 0.014);
 
-    v.currentProx = coords.proxFactor;
-    const proxAmp = coords.proxFactor * this.effects.proximityStrength;
-    const d = coords.inEarDepth * this.effects.inEarStrength;
-    v.currentInEar = d;
+    v.currentProx = ev.proxFactor;
+    v.currentZone = ev.zone;
+    const proxAmp = ev.proxFactor * this.effects.proximityStrength;
 
-    // 抑制远场前置低频随 d 增大对对侧耳造成衍射串音，把贴膜低频交给 Path B 纯单侧输出
+    const zd = PINNA_ZONE_DSP[ev.zone];
+    const zoneStrength = this.effects.pinnaZoneStrength;
+    const inEarStr = this.effects.inEarStrength;
+
+    // 混合直耦权重：在耳道深处主要受 inEarStrength 控制，其余耳廓分区受 contactBlend * pinnaZoneStrength 驱动
+    const canalWeight = ev.inEarDepth * inEarStr;
+    const pinnaContactWeight =
+      ev.zone === 'air' ? 0 : ev.contactDepth * zd.contactBlend * zoneStrength;
+    const d = Math.max(canalWeight, pinnaContactWeight * Math.max(0.35, inEarStr));
+    v.currentInEar = canalWeight;
+
+    // 抑制远场低频串耳，把贴膜低频交给 Path B 纯单侧输出
     v.proxLow.gain.setTargetAtTime(proxAmp * 6.5 * (1 - d * 0.85), now, 0.025);
     v.proxAir.gain.setTargetAtTime(proxAmp * 5.2 * (1 - d * 0.45), now, 0.025);
 
-    // 等功率交叉淡化：耳外 HRTF ⇄ 耳道单侧直耦
+    // 等功率交叉淡化：耳外 HRTF ⇄ 近场耳廓/耳道直耦
     const hrtfWeight = Math.cos(d * Math.PI * 0.5);
     const directWeight = Math.sin(d * Math.PI * 0.5);
-    v.hrtfGain.gain.setTargetAtTime(hrtfWeight, now, 0.018);
+    v.hrtfGain.gain.setTargetAtTime(hrtfWeight, now, 0.02);
 
-    // 入耳自动闪避回声：进入耳道瞬间切断 95% 乒乓延迟发送，保持极致干声贴膜感
-    v.voiceDelaySend.gain.setTargetAtTime(1 - d * 0.95, now, 0.025);
+    // 入耳 / 贴耳回声自动闪避
+    const duckFactor = ev.zone === 'air' ? canalWeight * 0.95 : Math.max(canalWeight * 0.95, zd.delayDuck * ev.contactDepth * inEarStr);
+    v.voiceDelaySend.gain.setTargetAtTime(Math.max(0.05, 1 - duckFactor), now, 0.028);
 
-    // 耳道半闭管腔体塑形：柔化外耳高频散射 + 鼓膜气压微振 + 管腔共振峰偏移
-    v.inEarOccludeLP.frequency.setTargetAtTime(16000 - d * 9400, now, 0.025);
-    v.inEarTympanicShelf.gain.setTargetAtTime(d * 8.5, now, 0.025);
-    v.inEarCanalPeak.frequency.setTargetAtTime(2650 - d * 700, now, 0.025);
-    v.inEarCanalPeak.gain.setTargetAtTime(d * 4.2, now, 0.025);
+    // L1 气导 + 硅胶结构传导双层滤波插值
+    const activeZ = ev.zone === 'air' ? 0 : zoneStrength * Math.max(0.4, ev.contactDepth);
+    const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 
-    // >42dB 单侧胶囊隔离（对侧仅留极微弱骨导质感，彻底消除双耳正中拉扯）
-    const ipsiGain = directWeight * 1.16;
-    const contraGain = directWeight * 0.007 * (1 - d * 0.5);
-    if (coords.earSide < 0) {
-      v.inEarGainL.gain.setTargetAtTime(ipsiGain, now, 0.018);
-      v.inEarGainR.gain.setTargetAtTime(contraGain, now, 0.018);
-    } else {
-      v.inEarGainL.gain.setTargetAtTime(contraGain, now, 0.018);
-      v.inEarGainR.gain.setTargetAtTime(ipsiGain, now, 0.018);
+    const airHpFreq = lerp(30, zd.airHp, activeZ);
+    let airLpFreq = lerp(18000, zd.airLp, activeZ);
+    let tympGainDb = lerp(ev.inEarDepth * 8.5 * inEarStr, zd.tympanicDb, activeZ);
+
+    // 耳屏 (tragus) 特殊气门动态调制：按刮时低通在 580Hz–4800Hz 间呼吸开合 + 鼓膜气压泵动
+    if (ev.zone === 'tragus' && activeZ > 0.1) {
+      const motionNorm = Math.min(1, frame.speed / 0.45);
+      const lfo = 0.5 + 0.5 * Math.sin(now * (5.2 + motionNorm * 6.5));
+      const valve = lfo * (0.45 + 0.55 * motionNorm);
+      airLpFreq = lerp(580, 4800, 1 - valve * 0.85);
+      tympGainDb += valve * 4.5 * activeZ;
     }
 
-    return { proxAmp, inEarApplied: d };
+    const peakFreq = lerp(2400, zd.peakHz, activeZ);
+    const peakQ = lerp(0.8, zd.peakQ, activeZ);
+    const peakDb = lerp(ev.inEarDepth * 3.5 * inEarStr, zd.peakDb, activeZ);
+
+    const notchFreq = lerp(7000, zd.notchHz, activeZ);
+    const notchQ = lerp(1.0, zd.notchQ, activeZ);
+    const notchDb = lerp(0, zd.notchDb, activeZ);
+
+    const airG = lerp(1.0, zd.airGain, activeZ);
+    const structG = lerp(ev.inEarDepth * 0.35 * inEarStr, zd.structGain, activeZ);
+
+    v.airHP.frequency.setTargetAtTime(airHpFreq, now, 0.028);
+    v.airLP.frequency.setTargetAtTime(airLpFreq, now, 0.026);
+    v.cavityPeak.frequency.setTargetAtTime(peakFreq, now, 0.028);
+    v.cavityPeak.Q.setTargetAtTime(peakQ, now, 0.028);
+    v.cavityPeak.gain.setTargetAtTime(peakDb, now, 0.028);
+    v.pinnaNotch.frequency.setTargetAtTime(notchFreq, now, 0.03);
+    v.pinnaNotch.Q.setTargetAtTime(notchQ, now, 0.03);
+    v.pinnaNotch.gain.setTargetAtTime(notchDb, now, 0.03);
+    v.tympanicShelf.gain.setTargetAtTime(tympGainDb, now, 0.028);
+
+    v.airLayerGain.gain.setTargetAtTime(airG, now, 0.028);
+    v.structLayerGain.gain.setTargetAtTime(structG, now, 0.028);
+
+    // 单侧胶囊隔离度（耳道深处达 >42dB，外耳廓保留温和头影骨导感）
+    const bleed = lerp(0.035, zd.contraBleed, Math.max(activeZ, canalWeight));
+    const ipsiGain = directWeight * 1.15;
+    const contraGain = directWeight * bleed * (1 - canalWeight * 0.5);
+    if (ev.earSide < 0) {
+      v.inEarGainL.gain.setTargetAtTime(ipsiGain, now, 0.02);
+      v.inEarGainR.gain.setTargetAtTime(contraGain, now, 0.02);
+    } else {
+      v.inEarGainL.gain.setTargetAtTime(contraGain, now, 0.02);
+      v.inEarGainR.gain.setTargetAtTime(ipsiGain, now, 0.02);
+    }
+
+    return { proxAmp, inEarApplied: d, evalSpace: ev };
   }
 
   public updateVoice(voiceId: string, frame: SpatialFrame): void {
@@ -949,9 +1121,14 @@ export class AudioEngine {
 
     const { proxAmp } = this.applySpatialRouting(v, frame, now);
 
-    const moved = Math.hypot(frame.nx - v.lastNx, frame.ny - v.lastNy);
-    v.lastNx = frame.nx;
-    v.lastNy = frame.ny;
+    const movedMeters = Math.hypot(
+      frame.x - v.lastX,
+      frame.y - v.lastY,
+      frame.z - v.lastZ
+    );
+    v.lastX = frame.x;
+    v.lastY = frame.y;
+    v.lastZ = frame.z;
 
     if (!frame.active) {
       v.loopGain.gain.setTargetAtTime(0, now, 0.06);
@@ -959,20 +1136,26 @@ export class AudioEngine {
       return;
     }
 
-    const speed = Math.max(0, frame.speed);
-    if (speed > 0.06) {
+    // 标定到与原归一化坐标系相同的手感速度（1 单位 ≈ 0.32m）
+    const speedNorm = Math.max(0, frame.speed / 0.32);
+    if (speedNorm > 0.05) {
       v.lastMoveTime = now;
     }
     const idleMs = (now - v.lastMoveTime) * 1000;
-    const movingBoost = idleMs < 95 ? Math.min(1.0, speed / 1.55) : 0;
+    const movingBoost = idleMs < 95 ? Math.min(1.0, speedNorm / 1.55) : 0;
 
     const mode = v.prop.mode;
 
     if (mode === 'continuous_friction') {
-      // 吹气/猫咪呼噜/耳廓揉捏按住时保持各自基底共鸣；纯刷子/羽毛停止移动后平滑归零
       const holdFloor = v.prop.holdFloor ? v.prop.holdFloor + proxAmp * 0.45 : 0.0;
-      const targetGain = Math.min(1.0, Math.max(holdFloor, Math.pow(movingBoost, 0.72) * (0.85 + proxAmp * 0.35)));
-      const targetFreq = Math.min(16000, v.prop.filterBaseHz + movingBoost * v.prop.filterSpeedHz + proxAmp * 850);
+      const targetGain = Math.min(
+        1.0,
+        Math.max(holdFloor, Math.pow(movingBoost, 0.72) * (0.85 + proxAmp * 0.35))
+      );
+      const targetFreq = Math.min(
+        16000,
+        v.prop.filterBaseHz + movingBoost * v.prop.filterSpeedHz + proxAmp * 850
+      );
       v.loopGain.gain.setTargetAtTime(targetGain, now, targetGain > 0.05 ? 0.024 : 0.055);
       v.filter.frequency.setTargetAtTime(targetFreq, now, 0.028);
       if (v.loopSource) {
@@ -981,38 +1164,42 @@ export class AudioEngine {
       }
       if (movingBoost > 0.24 && now - v.lastGrainTime > 0.14) {
         v.lastGrainTime = now;
-        this.emitRipple(frame.nx, frame.ny, v.prop.color, movingBoost * 0.7, 'brush');
+        this.emitRipple(frame.x, frame.y, frame.z, v.prop.color, movingBoost * 0.7, 'brush');
       }
     } else if (mode === 'hybrid_earpick') {
-      // 竹制耳勺：连续微刮擦 + 移动累积清脆轻触切片
       const scrapeFloor = proxAmp * 0.12;
-      const targetGain = Math.min(0.85, Math.max(scrapeFloor, movingBoost * (0.65 + proxAmp * 0.45)));
+      const targetGain = Math.min(
+        0.85,
+        Math.max(scrapeFloor, movingBoost * (0.65 + proxAmp * 0.45))
+      );
       v.loopGain.gain.setTargetAtTime(targetGain, now, 0.026);
       v.filter.frequency.setTargetAtTime(
         Math.max(1200, v.prop.filterBaseHz + (1 - movingBoost) * 600),
         now,
         0.03
       );
-      v.accumDist += moved;
-      const step = v.prop.triggerDistance ?? 0.13;
-      if (v.accumDist >= step && now - v.lastTriggerTime > 0.095) {
+      v.accumDist += movedMeters;
+      const stepMeters = (v.prop.triggerDistance ?? 0.13) * 0.28;
+      if (v.accumDist >= stepMeters && now - v.lastTriggerTime > 0.095) {
         v.accumDist = 0;
-        this.triggerSliceOnVoice(v, frame.nx, frame.ny, 0.48 + movingBoost * 0.42);
+        this.triggerSliceOnVoice(v, frame.x, frame.y, frame.z, 0.48 + movingBoost * 0.42);
       }
     } else if (mode === 'distance_tap') {
       v.loopGain.gain.setTargetAtTime(0, now, 0.04);
-      v.accumDist += moved;
-      const step = v.prop.triggerDistance ?? 0.16;
-      if (v.accumDist >= step && now - v.lastTriggerTime > 0.11) {
+      v.accumDist += movedMeters;
+      const stepMeters = (v.prop.triggerDistance ?? 0.16) * 0.28;
+      if (v.accumDist >= stepMeters && now - v.lastTriggerTime > 0.11) {
         v.accumDist = 0;
-        this.triggerSliceOnVoice(v, frame.nx, frame.ny, 0.56 + movingBoost * 0.4);
+        this.triggerSliceOnVoice(v, frame.x, frame.y, frame.z, 0.56 + movingBoost * 0.4);
       }
     } else if (mode === 'granular_liquid') {
-      // 碳酸气泡 & 芦荟胶：靠近耳侧密度与湿润感上升
       const wetBase = 0.22 + proxAmp * 0.55;
       const targetGain = Math.min(1.0, wetBase + movingBoost * 0.48);
       v.loopGain.gain.setTargetAtTime(targetGain, now, 0.04);
-      const targetFreq = Math.min(14500, v.prop.filterBaseHz + proxAmp * 2600 + movingBoost * v.prop.filterSpeedHz);
+      const targetFreq = Math.min(
+        14500,
+        v.prop.filterBaseHz + proxAmp * 2600 + movingBoost * v.prop.filterSpeedHz
+      );
       v.filter.frequency.setTargetAtTime(targetFreq, now, 0.035);
 
       const grainInterval = v.prop.grainFast
@@ -1020,25 +1207,35 @@ export class AudioEngine {
         : Math.max(0.18, 0.58 - proxAmp * 0.26 - movingBoost * 0.16);
       if (now - v.lastGrainTime > grainInterval) {
         v.lastGrainTime = now;
-        this.triggerSliceOnVoice(v, frame.nx, frame.ny, 0.24 + proxAmp * 0.42 + movingBoost * 0.28, 'grain');
+        this.triggerSliceOnVoice(
+          v,
+          frame.x,
+          frame.y,
+          frame.z,
+          0.24 + proxAmp * 0.42 + movingBoost * 0.28,
+          'grain'
+        );
       }
     } else if (mode === 'impulse_snip') {
       v.loopGain.gain.setTargetAtTime(0, now, 0.03);
-      v.accumDist += moved;
-      const step = v.prop.triggerDistance ?? 0.24;
-      if (v.accumDist >= step && now - v.lastTriggerTime > 0.2) {
+      v.accumDist += movedMeters;
+      const stepMeters = (v.prop.triggerDistance ?? 0.24) * 0.28;
+      if (v.accumDist >= stepMeters && now - v.lastTriggerTime > 0.2) {
         v.accumDist = 0;
-        this.triggerSliceOnVoice(v, frame.nx, frame.ny, 0.72 + movingBoost * 0.25);
+        this.triggerSliceOnVoice(v, frame.x, frame.y, frame.z, 0.72 + movingBoost * 0.25);
       }
     } else if (mode === 'resonance_fork') {
       v.loopGain.gain.setTargetAtTime(0, now, 0.03);
     }
   }
 
-  public async triggerVoiceImpulse(voiceId: string, propId: string, frame: SpatialFrame): Promise<void> {
+  public async triggerVoiceImpulse(
+    voiceId: string,
+    propId: string,
+    frame: SpatialFrame
+  ): Promise<void> {
     const v = await this.ensureVoice(voiceId, propId, voiceId === 'live', 1.0);
     if (!v || !this.ctx) return;
-    // 若目标切片尚未解码进缓存，先等待首片加载完成，防止首次点击新道具丢音
     const slices = v.prop.sliceUrls;
     if (slices && slices.length > 0) {
       const nextUrl = slices[v.sliceCursor % slices.length];
@@ -1048,13 +1245,14 @@ export class AudioEngine {
     }
     const now = this.ctx.currentTime;
     this.applySpatialRouting(v, frame, now);
-    this.triggerSliceOnVoice(v, frame.nx, frame.ny, 0.92, 'impulse');
+    this.triggerSliceOnVoice(v, frame.x, frame.y, frame.z, 0.92, 'impulse');
   }
 
   private triggerSliceOnVoice(
     v: VoiceChannel,
-    nx: number,
-    ny: number,
+    x: number,
+    y: number,
+    z: number,
     gain = 0.85,
     rippleKind: 'impulse' | 'grain' = 'impulse'
   ): void {
@@ -1063,7 +1261,9 @@ export class AudioEngine {
     if (!ctx || !slices || slices.length === 0) return;
 
     const url = slices[v.sliceCursor % slices.length];
-    v.sliceCursor = (v.sliceCursor + 1 + Math.floor(Math.random() * Math.max(1, slices.length - 1))) % slices.length;
+    v.sliceCursor =
+      (v.sliceCursor + 1 + Math.floor(Math.random() * Math.max(1, slices.length - 1))) %
+      slices.length;
     const buf = this.bufferCache.get(url);
     if (!buf) {
       void this.loadBuffer(url);
@@ -1084,12 +1284,19 @@ export class AudioEngine {
     src.start();
     v.lastTriggerTime = ctx.currentTime;
 
-    this.emitRipple(nx, ny, v.prop.color, Math.min(1, gain), rippleKind);
+    this.emitRipple(x, y, z, v.prop.color, Math.min(1, gain), rippleKind);
   }
 
-  private emitRipple(nx: number, ny: number, color: string, intensity: number, kind: 'impulse' | 'grain' | 'brush'): void {
+  private emitRipple(
+    x: number,
+    y: number,
+    z: number,
+    color: string,
+    intensity: number,
+    kind: 'impulse' | 'grain' | 'brush'
+  ): void {
     if (this.onRipple) {
-      this.onRipple({ nx, ny, color, intensity, kind });
+      this.onRipple({ x, y, z, color, intensity, kind });
     }
   }
 
@@ -1156,7 +1363,11 @@ export class AudioEngine {
     });
   }
 
-  private handleRecorderMessage(msg: { type: string; left?: Float32Array; right?: Float32Array }): void {
+  private handleRecorderMessage(msg: {
+    type: string;
+    left?: Float32Array;
+    right?: Float32Array;
+  }): void {
     if (!msg) return;
     if (msg.type === 'chunk' && msg.left && msg.right) {
       this.recLeftChunks.push(msg.left);
