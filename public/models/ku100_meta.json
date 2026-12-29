@@ -1,0 +1,27 @@
+{
+  "source": "Neumann KU 100 official studio photo (TRELLIS Image-to-3D + Blender 5.0 Nextel calibrated)",
+  "coordinateSystem": "+X right ear, +Y up, -Z front/face, +Z back",
+  "headMinY": -0.1531,
+  "headMaxY": 0.1206,
+  "standMinY": -0.2131,
+  "bboxSize": {
+    "width": 0.19,
+    "height": 0.2736,
+    "depth": 0.2198
+  },
+  "leftEarCenter": [
+    -0.0832,
+    0.0016,
+    -0.0002
+  ],
+  "rightEarCenter": [
+    0.0831,
+    -0.0016,
+    0.0002
+  ],
+  "earCanalX": 0.0832,
+  "earCanalY": 0.0,
+  "earCanalZ": 0.0,
+  "outerEarX": 0.095,
+  "headTriangles": 21620
+}

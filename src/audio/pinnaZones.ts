@@ -32,7 +32,10 @@ export interface PinnaZoneDsp {
   contactBlend: number;
 }
 
-export const EAR_CANAL_X = 0.098;
+export const EAR_CANAL_X = 0.0832;
+export const EAR_CANAL_Y = 0.0;
+export const EAR_CANAL_Z = 0.0;
+export const OUTER_EAR_X = 0.095;
 
 export const PINNA_ZONE_META: Record<PinnaZone, PinnaZoneMeta> = {
   air: {
@@ -218,34 +221,36 @@ export function inferPinnaZoneFrom3D(
 } {
   const earSide: -1 | 1 = x < 0 ? -1 : 1;
   const dx = Math.abs(x) - EAR_CANAL_X;
-  const dist = Math.hypot(dx, y, z);
+  const dy = y - EAR_CANAL_Y;
+  const dz = z - EAR_CANAL_Z;
+  const dist = Math.hypot(dx, dy, dz);
 
-  // 超出耳廓接触包络范围则归为自由空间 air
-  if (dist > 0.068 || Math.abs(x) < 0.072) {
+  // 超出耳廓接触包络范围则归为自由空间 air（基于实测 KU 100 GLB 双耳宽度 190mm 校准）
+  if (dist > 0.064 || Math.abs(x) < 0.064) {
     return { zone: 'air', earSide, contactDepth: 0, inEarDepth: 0 };
   }
 
   // 越靠近耳廓接触深度越高（平滑过渡避免边界突变）
-  const rawContact = Math.max(0, Math.min(1, (0.068 - dist) / 0.042));
+  const rawContact = Math.max(0, Math.min(1, (0.064 - dist) / 0.040));
   const contactDepth = rawContact * rawContact * (3 - 2 * rawContact);
 
   // 耳道深处判断
-  const rawInEar = Math.max(0, Math.min(1, (0.025 - dist) / 0.018));
+  const rawInEar = Math.max(0, Math.min(1, (0.024 - dist) / 0.017));
   const inEarDepth = rawInEar * rawInEar * (3 - 2 * rawInEar);
 
-  if (dist < 0.019) {
+  if (dist < 0.018) {
     return { zone: 'canal', earSide, contactDepth: 1.0, inEarDepth };
   }
-  if (y < -0.022 && Math.abs(z) < 0.026) {
+  if (dy < -0.021 && Math.abs(dz) < 0.026) {
     return { zone: 'lobe', earSide, contactDepth, inEarDepth: inEarDepth * 0.3 };
   }
-  if (z > 0.014 && Math.abs(y) < 0.036) {
+  if (dz > 0.013 && Math.abs(dy) < 0.036) {
     return { zone: 'behind', earSide, contactDepth, inEarDepth: inEarDepth * 0.2 };
   }
-  if (z < -0.008 && Math.abs(y) < 0.019 && dist < 0.038) {
+  if (dz < -0.008 && Math.abs(dy) < 0.019 && dist < 0.036) {
     return { zone: 'tragus', earSide, contactDepth, inEarDepth: Math.max(inEarDepth, 0.35 * contactDepth) };
   }
-  if (y > 0.018 || z > 0.008 || dist > 0.034) {
+  if (dy > 0.018 || dz > 0.008 || dist > 0.033) {
     return { zone: 'helix', earSide, contactDepth, inEarDepth: inEarDepth * 0.25 };
   }
   return { zone: 'concha', earSide, contactDepth, inEarDepth: Math.max(inEarDepth, 0.45 * contactDepth) };

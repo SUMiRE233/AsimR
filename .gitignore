@@ -2,6 +2,7 @@ node_modules/
 dist/
 dist-ssr/
 scripts/.audio_cache/
+scripts/.model_cache/
 *.local
 .env
 .env.*

@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import gsap from 'gsap';
 import {
   Camera,
@@ -14,8 +16,13 @@ import {
   MeterSnapshot,
   RippleEvent,
   evaluate3DListenerSpace,
+  resolvePublicAssetUrl,
 } from '../audio/AudioEngine';
 import {
+  EAR_CANAL_X,
+  EAR_CANAL_Y,
+  EAR_CANAL_Z,
+  OUTER_EAR_X,
   PINNA_ZONE_META,
   PinnaZone,
 } from '../audio/pinnaZones';
@@ -53,280 +60,34 @@ interface Ku100Stage3DProps {
 
 type CameraPresetId = 'overview' | 'left_ear' | 'right_ear' | 'back';
 
+const STAND_FLOOR_Y = -0.2131;
+
 const CAMERA_PRESETS: Record<
   CameraPresetId,
   { label: string; pos: [number, number, number]; target: [number, number, number] }
 > = {
   // 脑后上方俯斜：左耳(-X)在画面左侧、右耳(+X)在画面右侧，与佩戴耳机直觉 100% 一致
-  overview: { label: '全景俯斜', pos: [0, 0.34, 0.44], target: [0, 0, -0.01] },
-  left_ear: { label: '左耳特写', pos: [-0.28, 0.025, 0.035], target: [-0.095, 0, 0] },
-  right_ear: { label: '右耳特写', pos: [0.28, 0.025, 0.035], target: [0.095, 0, 0] },
-  back: { label: '耳背/后脑', pos: [0, 0.09, 0.46], target: [0, 0, 0.02] },
+  overview: { label: '全景俯斜', pos: [0, 0.24, 0.66], target: [0, -0.06, 0] },
+  left_ear: { label: '左耳特写', pos: [-0.34, 0.015, 0.02], target: [-EAR_CANAL_X, EAR_CANAL_Y, EAR_CANAL_Z] },
+  right_ear: { label: '右耳特写', pos: [0.34, 0.015, 0.02], target: [EAR_CANAL_X, EAR_CANAL_Y, EAR_CANAL_Z] },
+  back: { label: '耳背/后脑', pos: [0, 0.03, 0.62], target: [0, -0.05, 0.0] },
 };
 
-/**
- * 构建高精度程序化 KU100 头颅声学障板模型（右手坐标系：+X 右耳 / +Y 头顶 / -Z 额前人脸）。
- */
-function buildKu100HeadGroup(): THREE.Group {
-  const headGroup = new THREE.Group();
-
-  const shellMat = new THREE.MeshStandardMaterial({
-    color: 0x22262e,
-    roughness: 0.46,
-    metalness: 0.32,
-  });
-  const trimMat = new THREE.MeshStandardMaterial({
-    color: 0xc59a5c,
-    roughness: 0.28,
-    metalness: 0.85,
-  });
-  const baseMat = new THREE.MeshStandardMaterial({
-    color: 0x16191f,
-    roughness: 0.58,
-    metalness: 0.5,
-  });
-
-  // 高细分形变颅骨 + 额头 + 鼻梁（朝 -Z）+ 轻微下颌收窄
-  const geo = new THREE.SphereGeometry(1, 64, 48);
-  const pos = geo.attributes.position as THREE.BufferAttribute;
-  for (let i = 0; i < pos.count; i++) {
-    let vx = pos.getX(i);
-    let vy = pos.getY(i);
-    let vz = pos.getZ(i);
-
-    // 基础头颅椭球尺寸（米）
-    let x = vx * 0.088;
-    let y = vy * 0.112;
-    let z = vz * 0.104;
-
-    // 颞部/太阳穴微扁平
-    if (Math.abs(vx) > 0.65 && vy > -0.2 && vy < 0.45) {
-      x *= 0.96;
-    }
-    // 后脑略圆润突出（+Z）
-    if (vz > 0.25 && vy > -0.3) {
-      z += Math.pow(vz - 0.25, 1.5) * 0.022 * (1 - Math.abs(vy) * 0.45);
-    }
-    // 下颌收窄（下方且偏前 -Z）
-    if (vy < -0.2) {
-      const jawT = Math.min(1, (-vy - 0.2) / 0.8);
-      x *= 1 - jawT * 0.22;
-      if (vz < 0) z *= 1 - jawT * 0.12;
-    }
-    // 眉弓轻微隆起（-Z）
-    if (vz < -0.5 && vy > 0.12 && vy < 0.42 && Math.abs(vx) < 0.68) {
-      z -= 0.006 * Math.sin(((vy - 0.12) / 0.3) * Math.PI);
-    }
-    // 鼻梁与鼻尖方向指示（-Z）
-    if (vz < -0.7 && vy > -0.32 && vy < 0.2 && Math.abs(vx) < 0.22) {
-      const nxW = 1 - Math.abs(vx) / 0.22;
-      const nyW = Math.sin(((vy + 0.32) / 0.52) * Math.PI);
-      const bump = nxW * nxW * nyW * (vy < 0 ? 0.024 : 0.015);
-      z -= bump;
-    }
-
-    pos.setXYZ(i, x, y, z);
-  }
-  geo.computeVertexNormals();
-  const cranium = new THREE.Mesh(geo, shellMat);
-  cranium.castShadow = true;
-  cranium.receiveShadow = true;
-  cranium.userData = { isHead: true };
-  headGroup.add(cranium);
-
-  // 额顶与中轴精密蚀刻接缝环（提升 3D 旋转时的朝向辨识度）
-  const seamGeo = new THREE.TorusGeometry(0.089, 0.0009, 8, 96);
-  const seamMat = new THREE.MeshBasicMaterial({
-    color: 0xdfa35c,
-    transparent: true,
-    opacity: 0.22,
-  });
-  const seam = new THREE.Mesh(seamGeo, seamMat);
-  seam.rotation.y = Math.PI / 2;
-  seam.scale.set(1.16, 1.24, 1);
-  headGroup.add(seam);
-
-  // 颈部金属立柱与黄铜卡环
-  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.044, 0.052, 0.078, 36), baseMat);
-  neck.position.y = -0.125;
-  neck.castShadow = true;
-  neck.receiveShadow = true;
-  headGroup.add(neck);
-
-  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.047, 0.0028, 12, 48), trimMat);
-  collar.rotation.x = Math.PI / 2;
-  collar.position.y = -0.106;
-  headGroup.add(collar);
-
-  // 底部圆盘声学底座
-  const plinth = new THREE.Mesh(new THREE.CylinderGeometry(0.115, 0.125, 0.018, 48), baseMat);
-  plinth.position.y = -0.168;
-  plinth.receiveShadow = true;
-  headGroup.add(plinth);
-
-  const plinthRing = new THREE.Mesh(new THREE.TorusGeometry(0.12, 0.0016, 10, 64), trimMat);
-  plinthRing.rotation.x = Math.PI / 2;
-  plinthRing.position.y = -0.159;
-  headGroup.add(plinthRing);
-
-  return headGroup;
-}
-
-interface EarAssembly {
+interface EarOverlayRig {
   group: THREE.Group;
-  zoneMeshes: Record<Exclude<PinnaZone, 'air'>, THREE.Mesh[]>;
-  materials: Record<Exclude<PinnaZone, 'air'>, THREE.MeshStandardMaterial>;
   haloMesh: THREE.Mesh;
   delayRing: THREE.Mesh;
   cupShield: THREE.Mesh;
-  pickables: THREE.Object3D[];
 }
 
 /**
- * 构建带 6 个独立解剖分区（helix / behind / concha / tragus / lobe / canal）的 3D 医疗硅胶耳廓。
- * side = -1 左耳 (-X)，side = +1 右耳 (+X)。
+ * 构建双耳非侵入式声学状态指示环（RMS 暖琥珀光晕、Delay 回声环、Q/E 捂耳声学罩）。
+ * 注意：按当前阶段设计不添加鼠标球体、波纹涟漪或模型表面高亮。
  */
-function buildSiliconeEar(side: -1 | 1): EarAssembly {
+function buildEarOverlay(side: -1 | 1): EarOverlayRig {
   const group = new THREE.Group();
-  group.position.set(side * 0.085, 0.0, 0.0);
+  group.position.set(side * (OUTER_EAR_X + 0.004), EAR_CANAL_Y, EAR_CANAL_Z);
 
-  const makeSkinMat = (hex: number) =>
-    new THREE.MeshStandardMaterial({
-      color: hex,
-      roughness: 0.62,
-      metalness: 0.04,
-      emissive: new THREE.Color(0x000000),
-      emissiveIntensity: 0,
-    });
-
-  const materials: Record<Exclude<PinnaZone, 'air'>, THREE.MeshStandardMaterial> = {
-    helix: makeSkinMat(0xc39c86),
-    behind: makeSkinMat(0xa6806c),
-    concha: makeSkinMat(0x9a7360),
-    tragus: makeSkinMat(0xc8a28b),
-    lobe: makeSkinMat(0xbe957f),
-    canal: new THREE.MeshStandardMaterial({
-      color: 0xdca760,
-      roughness: 0.25,
-      metalness: 0.85,
-      emissive: new THREE.Color(0x000000),
-      emissiveIntensity: 0,
-    }),
-  };
-
-  const zoneMeshes: Record<Exclude<PinnaZone, 'air'>, THREE.Mesh[]> = {
-    helix: [],
-    behind: [],
-    concha: [],
-    tragus: [],
-    lobe: [],
-    canal: [],
-  };
-  const pickables: THREE.Object3D[] = [];
-
-  const registerPart = (mesh: THREE.Mesh, zone: Exclude<PinnaZone, 'air'>) => {
-    mesh.userData = { earSide: side, zone };
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    group.add(mesh);
-    zoneMeshes[zone].push(mesh);
-    pickables.push(mesh);
-  };
-
-  // 1. 耳背沟与耳廓背板 (behind)：位于耳廓后侧 (+Z) 与头颅衔接
-  const behindGeo = new THREE.SphereGeometry(0.025, 28, 22);
-  behindGeo.scale(0.32, 1.38, 0.92);
-  const behindMesh = new THREE.Mesh(behindGeo, materials.behind);
-  behindMesh.position.set(side * 0.008, 0.004, 0.011);
-  behindMesh.rotation.y = side * -0.32;
-  registerPart(behindMesh, 'behind');
-
-  // 2. 耳轮外沿 (helix)：3D 样条曲线卷边外轮 + 对耳轮脊（两端加圆球封口）
-  const helixPts = [
-    new THREE.Vector3(side * 0.012, 0.009, -0.013),
-    new THREE.Vector3(side * 0.016, 0.027, -0.01),
-    new THREE.Vector3(side * 0.019, 0.036, 0.004),
-    new THREE.Vector3(side * 0.021, 0.025, 0.021),
-    new THREE.Vector3(side * 0.019, 0.004, 0.024),
-    new THREE.Vector3(side * 0.015, -0.018, 0.017),
-  ];
-  const helixCurve = new THREE.CatmullRomCurve3(helixPts);
-  const helixTube = new THREE.Mesh(
-    new THREE.TubeGeometry(helixCurve, 44, 0.0068, 16, false),
-    materials.helix
-  );
-  registerPart(helixTube, 'helix');
-  for (const endPt of [helixPts[0], helixPts[helixPts.length - 1]]) {
-    const cap = new THREE.Mesh(new THREE.SphereGeometry(0.0068, 14, 12), materials.helix);
-    cap.position.copy(endPt);
-    registerPart(cap, 'helix');
-  }
-
-  // 对耳轮软骨内脊（两端圆滑收口）
-  const antiPts = [
-    new THREE.Vector3(side * 0.0145, 0.022, 0.002),
-    new THREE.Vector3(side * 0.017, 0.011, 0.011),
-    new THREE.Vector3(side * 0.0145, -0.009, 0.009),
-  ];
-  const antiTube = new THREE.Mesh(
-    new THREE.TubeGeometry(new THREE.CatmullRomCurve3(antiPts), 24, 0.0046, 12, false),
-    materials.helix
-  );
-  registerPart(antiTube, 'helix');
-  for (const endPt of [antiPts[0], antiPts[antiPts.length - 1]]) {
-    const cap = new THREE.Mesh(new THREE.SphereGeometry(0.0046, 12, 10), materials.helix);
-    cap.position.copy(endPt);
-    registerPart(cap, 'helix');
-  }
-
-  // 3. 耳甲腔 (concha)：光滑碗状凹腔底盘，稍微外置盖住背板前侧面使全碗底稳定可拾取
-  const conchaGeo = new THREE.SphereGeometry(0.0175, 28, 22);
-  conchaGeo.scale(0.32, 1.24, 0.96);
-  const conchaMesh = new THREE.Mesh(conchaGeo, materials.concha);
-  conchaMesh.position.set(side * 0.0124, 0.0025, 0.003);
-  registerPart(conchaMesh, 'concha');
-
-  // 4. 耳屏 (tragus)：耳道前方 (-Z) 小软骨瓣
-  const tragusGeo = new THREE.SphereGeometry(0.009, 20, 16);
-  tragusGeo.scale(0.62, 1.12, 0.82);
-  const tragusMesh = new THREE.Mesh(tragusGeo, materials.tragus);
-  tragusMesh.position.set(side * 0.0155, -0.002, -0.0135);
-  registerPart(tragusMesh, 'tragus');
-
-  // 5. 耳垂 (lobe)：下方饱满软硅胶肉垫
-  const lobeGeo = new THREE.SphereGeometry(0.0142, 24, 20);
-  lobeGeo.scale(0.55, 0.98, 1.04);
-  const lobeMesh = new THREE.Mesh(lobeGeo, materials.lobe);
-  lobeMesh.position.set(side * 0.012, -0.029, 0.004);
-  registerPart(lobeMesh, 'lobe');
-
-  // 6. 耳道孔 (canal) + 拉丝黄铜拾音振膜胶囊（向外偏移消除与 concha 共面 Z-fighting）
-  const canalWall = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.0086, 0.0072, 0.010, 28),
-    new THREE.MeshStandardMaterial({ color: 0x1a1310, roughness: 0.92, metalness: 0.08 })
-  );
-  canalWall.rotation.z = Math.PI / 2;
-  canalWall.position.set(side * 0.0142, -0.0005, -0.001);
-  canalWall.userData = { earSide: side, zone: 'canal' };
-  group.add(canalWall);
-  pickables.push(canalWall);
-
-  const capsule = new THREE.Mesh(new THREE.CylinderGeometry(0.0058, 0.0058, 0.0035, 28), materials.canal);
-  capsule.rotation.z = Math.PI / 2;
-  capsule.position.set(side * 0.0185, -0.0005, -0.001);
-  registerPart(capsule, 'canal');
-
-  // 隐形宽容耳道热区球（收紧半径到 0.0088m，保留外围耳甲腔 concha 拾取面积）
-  const hitCanal = new THREE.Mesh(
-    new THREE.SphereGeometry(0.0088, 16, 12),
-    new THREE.MeshBasicMaterial({ visible: false })
-  );
-  hitCanal.position.set(side * 0.0185, -0.0005, -0.001);
-  hitCanal.userData = { earSide: side, zone: 'canal' };
-  group.add(hitCanal);
-  pickables.push(hitCanal);
-
-  // 实时双耳 RMS 暖琥珀光晕 & Ping-Pong Delay 回声脉冲环
   const haloMat = new THREE.MeshBasicMaterial({
     color: 0xdfa35c,
     transparent: true,
@@ -334,9 +95,9 @@ function buildSiliconeEar(side: -1 | 1): EarAssembly {
     side: THREE.DoubleSide,
     depthWrite: false,
   });
-  const haloMesh = new THREE.Mesh(new THREE.RingGeometry(0.018, 0.032, 40), haloMat);
+  const haloMesh = new THREE.Mesh(new THREE.RingGeometry(0.019, 0.031, 48), haloMat);
   haloMesh.rotation.y = Math.PI / 2;
-  haloMesh.position.set(side * 0.028, 0, 0);
+  haloMesh.position.set(side * 0.012, 0, 0);
   group.add(haloMesh);
 
   const delayMat = new THREE.MeshBasicMaterial({
@@ -346,29 +107,28 @@ function buildSiliconeEar(side: -1 | 1): EarAssembly {
     side: THREE.DoubleSide,
     depthWrite: false,
   });
-  const delayRing = new THREE.Mesh(new THREE.RingGeometry(0.03, 0.034, 48), delayMat);
+  const delayRing = new THREE.Mesh(new THREE.RingGeometry(0.031, 0.0345, 56), delayMat);
   delayRing.rotation.y = Math.PI / 2;
-  delayRing.position.set(side * 0.032, 0, 0);
+  delayRing.position.set(side * 0.016, 0, 0);
   group.add(delayRing);
 
-  // 3D 捂耳半透明声学罩（Q / E）
-  const cupGeo = new THREE.SphereGeometry(0.048, 28, 20, 0, Math.PI * 2, 0, Math.PI * 0.56);
+  const cupGeo = new THREE.SphereGeometry(0.046, 32, 22, 0, Math.PI * 2, 0, Math.PI * 0.56);
   cupGeo.rotateZ(side < 0 ? Math.PI / 2 : -Math.PI / 2);
   const cupMat = new THREE.MeshStandardMaterial({
     color: 0xdfa35c,
     transparent: true,
     opacity: 0.28,
-    roughness: 0.4,
-    metalness: 0.15,
+    roughness: 0.42,
+    metalness: 0.12,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
   const cupShield = new THREE.Mesh(cupGeo, cupMat);
-  cupShield.position.set(side * 0.008, 0, 0);
+  cupShield.position.set(side * -0.008, 0, 0);
   cupShield.visible = false;
   group.add(cupShield);
 
-  return { group, zoneMeshes, materials, haloMesh, delayRing, cupShield, pickables };
+  return { group, haloMesh, delayRing, cupShield };
 }
 
 export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
@@ -392,6 +152,8 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
   const controlsRef = useRef<OrbitControls | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
 
+  const [modelLoaded, setModelLoaded] = useState(false);
+  const [modelError, setModelError] = useState<string | null>(null);
   const [interactionMode, setInteractionMode] = useState<'prop' | 'orbit'>('prop');
   const [activePreset, setActivePreset] = useState<CameraPresetId>('overview');
   const [hud, setHud] = useState({
@@ -452,11 +214,12 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
     if (!container) return;
     container.innerHTML = '';
 
+    let disposed = false;
     const scene = new THREE.Scene();
 
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
-    const camera = new THREE.PerspectiveCamera(38, width / height, 0.02, 10);
+    const camera = new THREE.PerspectiveCamera(36, width / height, 0.02, 10);
     camera.position.set(...CAMERA_PRESETS.overview.pos);
     cameraRef.current = camera;
 
@@ -468,18 +231,27 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width, height);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.08;
+    renderer.toneMappingExposure = 1.12;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(renderer.domElement);
 
+    // 棚拍级 IBL 环境反射（RoomEnvironment）让 Nextel 哑光漆面与 CNC 阳极氧化底座质感更真实
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const roomEnv = new RoomEnvironment();
+    const envTarget = pmrem.fromScene(roomEnv, 0.04);
+    scene.environment = envTarget.texture;
+    if ('environmentIntensity' in scene) {
+      (scene as THREE.Scene & { environmentIntensity: number }).environmentIntensity = 0.72;
+    }
+
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
-    controls.minDistance = 0.14;
-    controls.maxDistance = 1.1;
+    controls.minDistance = 0.16;
+    controls.maxDistance = 1.15;
     controls.target.set(...CAMERA_PRESETS.overview.target);
-    // 左键留给道具刮擦，右键/中键旋转，滚轮缩放
     controls.mouseButtons = {
       LEFT: THREE.MOUSE.ROTATE,
       MIDDLE: THREE.MOUSE.DOLLY,
@@ -489,29 +261,44 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
     controls.update();
     controlsRef.current = controls;
 
-    // 暗夜声学工作室布光（暖钨丝主光 + 冷钛侧轮廓光 + 柔和半球光）
-    const hemi = new THREE.HemisphereLight(0xdce6f2, 0x1d1814, 0.85);
+    // 三点式柔光暗夜声学棚布光（正反双侧均衡补光，确保红铭牌与背部双旋钮都层次分明）
+    const hemi = new THREE.HemisphereLight(0xf2efe9, 0x221e1a, 0.95);
     scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight(0xffe1be, 2.2);
-    keyLight.position.set(0.35, 0.55, 0.35);
+    const keyLight = new THREE.DirectionalLight(0xffebd6, 2.45);
+    keyLight.position.set(0.45, 0.62, 0.48);
     keyLight.castShadow = true;
     keyLight.shadow.mapSize.set(1024, 1024);
+    keyLight.shadow.bias = -0.0004;
+    keyLight.shadow.radius = 4;
     keyLight.shadow.camera.near = 0.1;
     keyLight.shadow.camera.far = 2.0;
+    keyLight.shadow.camera.left = -0.25;
+    keyLight.shadow.camera.right = 0.25;
+    keyLight.shadow.camera.top = 0.25;
+    keyLight.shadow.camera.bottom = -0.25;
     scene.add(keyLight);
 
-    const rimLightL = new THREE.DirectionalLight(0x7ab6bf, 1.05);
-    rimLightL.position.set(-0.5, 0.25, -0.3);
-    scene.add(rimLightL);
+    const frontFill = new THREE.DirectionalLight(0xebf1f7, 1.85);
+    frontFill.position.set(-0.32, 0.28, -0.62);
+    scene.add(frontFill);
 
-    const rimLightR = new THREE.DirectionalLight(0xdfa35c, 0.85);
-    rimLightR.position.set(0.45, 0.15, -0.25);
-    scene.add(rimLightR);
+    const rimLight = new THREE.DirectionalLight(0xffe0be, 1.15);
+    rimLight.position.set(0.42, 0.26, -0.32);
+    scene.add(rimLight);
 
-    // 地面参考圆环（0.18m / 0.30m）与方位刻度
+    // 地面参考圆环与柔和阴影承接圆盘
+    const shadowFloor = new THREE.Mesh(
+      new THREE.CircleGeometry(0.42, 64),
+      new THREE.ShadowMaterial({ opacity: 0.38 })
+    );
+    shadowFloor.rotation.x = -Math.PI / 2;
+    shadowFloor.position.y = STAND_FLOOR_Y - 0.0005;
+    shadowFloor.receiveShadow = true;
+    scene.add(shadowFloor);
+
     const makeRing = (radius: number, opacity: number, color = 0xfff5e8) => {
-      const geo = new THREE.RingGeometry(radius - 0.0012, radius + 0.0012, 96);
+      const geo = new THREE.RingGeometry(radius - 0.001, radius + 0.001, 96);
       const mat = new THREE.MeshBasicMaterial({
         color,
         transparent: true,
@@ -520,44 +307,56 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
       });
       const ring = new THREE.Mesh(geo, mat);
       ring.rotation.x = -Math.PI / 2;
-      ring.position.y = -0.176;
+      ring.position.y = STAND_FLOOR_Y - 0.001;
       return ring;
     };
     scene.add(makeRing(0.18, 0.12, 0xdfa35c));
-    scene.add(makeRing(0.28, 0.07));
-    scene.add(makeRing(0.38, 0.05));
+    scene.add(makeRing(0.28, 0.065));
+    scene.add(makeRing(0.38, 0.045));
 
-    // KU100 假人头 + 双侧硅胶耳廓
-    const headGroup = buildKu100HeadGroup();
-    scene.add(headGroup);
-
-    const earL = buildSiliconeEar(-1);
-    const earR = buildSiliconeEar(1);
+    // 左右耳非侵入式状态光环与捂耳罩
+    const earL = buildEarOverlay(-1);
+    const earR = buildEarOverlay(1);
     scene.add(earL.group);
     scene.add(earR.group);
 
-    // 射线拾取对象：耳廓优先，头颅兜底
-    const pickTargets: THREE.Object3D[] = [
-      ...earL.pickables,
-      ...earR.pickables,
-      ...headGroup.children.filter((c) => c.userData.isHead),
-    ];
+    // 射线拾取目标：加载后的高精度 Neumann KU 100 GLB 网格
+    const pickTargets: THREE.Object3D[] = [];
+    const loader = new GLTFLoader();
+    const glbUrl = resolvePublicAssetUrl('/models/ku100.glb');
 
-    // 3D 手持道具探头球体与外光晕
-    const propProbe = new THREE.Mesh(
-      new THREE.SphereGeometry(0.011, 24, 18),
-      new THREE.MeshStandardMaterial({
-        color: new THREE.Color(liveStateRef.current.selectedProp.color),
-        emissive: new THREE.Color(liveStateRef.current.selectedProp.color),
-        emissiveIntensity: 0.55,
-        roughness: 0.25,
-        metalness: 0.15,
-      })
+    loader.load(
+      glbUrl,
+      (gltf) => {
+        if (disposed) return;
+        const root = gltf.scene;
+        // Blender glTF 导出 (+Y Up) 会把 -Y 前脸映射到 +Z，绕 Y 旋转 180° 使前脸严格朝向 Web Audio -Z、右耳朝 +X、后脑旋钮朝 +Z
+        root.rotation.y = Math.PI;
+        root.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh) {
+            const mesh = obj as THREE.Mesh;
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            const mat = mesh.material as THREE.MeshStandardMaterial;
+            if (mat && mat.map) {
+              mat.map.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+            }
+            pickTargets.push(mesh);
+          }
+        });
+        scene.add(root);
+        setModelLoaded(true);
+        setModelError(null);
+      },
+      undefined,
+      (err) => {
+        if (disposed) return;
+        console.error('Failed to load KU100 GLB:', err);
+        setModelError('3D 模型加载失败');
+      }
     );
-    propProbe.visible = false;
-    scene.add(propProbe);
 
-    // 3D Motion Looper 空间轨迹丝带与幽灵球池（最多 3 条）
+    // 3D Motion Looper 空间轨迹丝带与幽灵球池（保留轨迹回放指示）
     const looperMeshes = [0, 1, 2].map(() => {
       const lineGeo = new THREE.BufferGeometry();
       const lineMat = new THREE.LineBasicMaterial({
@@ -570,7 +369,7 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
       scene.add(line);
 
       const dot = new THREE.Mesh(
-        new THREE.SphereGeometry(0.0085, 16, 12),
+        new THREE.SphereGeometry(0.0075, 16, 12),
         new THREE.MeshBasicMaterial({ color: 0xdfa35c })
       );
       dot.visible = false;
@@ -578,32 +377,7 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
       return { line, lineGeo, lineMat, dot, lastLayerId: '' };
     });
 
-    // 3D 声波涟漪池
-    const ripplePool: Array<{
-      mesh: THREE.Mesh;
-      mat: THREE.MeshBasicMaterial;
-      age: number;
-      maxAge: number;
-      grow: number;
-      active: boolean;
-    }> = [];
-    const sharedRippleGeo = new THREE.RingGeometry(0.008, 0.0115, 32);
-    for (let i = 0; i < 20; i++) {
-      const mat = new THREE.MeshBasicMaterial({
-        color: 0xdfa35c,
-        transparent: true,
-        opacity: 0,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      });
-      const mesh = new THREE.Mesh(sharedRippleGeo, mat);
-      mesh.visible = false;
-      scene.add(mesh);
-      ripplePool.push({ mesh, mat, age: 0, maxAge: 0.7, grow: 0.06, active: false });
-    }
-    let rippleCursor = 0;
-
-    // 指针射线投射状态
+    // 指针射线投射状态（无鼠标视觉球、无涟漪、无模型高亮）
     const raycaster = new THREE.Raycaster();
     const pointerNdc = new THREE.Vector2();
     const dragPlane = new THREE.Plane();
@@ -632,32 +406,19 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
       pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointerNdc, camera);
 
-      const hits = raycaster.intersectObjects(pickTargets, false);
-      if (hits.length > 0) {
-        const first = hits[0];
-        const pt = first.point;
-        const ud = first.object.userData as { earSide?: -1 | 1; zone?: PinnaZone; isHead?: boolean };
-        if (ud.zone && ud.earSide) {
+      if (pickTargets.length > 0) {
+        const hits = raycaster.intersectObjects(pickTargets, false);
+        if (hits.length > 0) {
+          const pt = hits[0].point;
           return {
             x: pt.x,
             y: pt.y,
             z: pt.z,
-            zone: ud.zone,
-            earSide: ud.earSide,
-            contactDepth: 1.0,
           };
         }
-        return {
-          x: pt.x,
-          y: pt.y,
-          z: pt.z,
-          zone: undefined,
-          earSide: undefined,
-          contactDepth: undefined,
-        };
       }
 
-      // 未命中模型时，投射到随镜头朝向旋转的过原点空间平面（侧视上下=真高度Y，俯视上下=真前后Z）
+      // 未命中模型时，投射到随镜头朝向旋转的过目标点空间平面
       camera.getWorldDirection(camDir);
       dragPlane.setFromNormalAndCoplanarPoint(camDir.clone().negate(), controls.target);
       if (raycaster.ray.intersectPlane(dragPlane, hitPoint)) {
@@ -666,9 +427,6 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
           x: clamp(hitPoint.x, 0.36),
           y: clamp(hitPoint.y, 0.28),
           z: clamp(hitPoint.z, 0.36),
-          zone: undefined,
-          earSide: undefined,
-          contactDepth: undefined,
         };
       }
       return null;
@@ -795,7 +553,6 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
     });
     resizeObserver.observe(container);
 
-    // 停驻速度衰减定时器
     const decayTimer = window.setInterval(() => {
       const dt = performance.now() - pointerState.lastTime;
       const engaged =
@@ -808,72 +565,37 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
       }
     }, 45);
 
-    // 60fps 主渲染循环
     let rafId = 0;
-    let lastTs = performance.now();
     let lastHudTs = 0;
 
     const animate = (ts: number) => {
-      const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
-      lastTs = ts;
       controls.update();
 
       const st = liveStateRef.current;
       const m = metersRef.current;
 
-      // 更新 3D 捂耳声学罩与双耳光晕
+      // 保持队列不堆积（鼠标涟漪视觉已按需移除）
+      if (ripplesRef.current.length > 0) {
+        ripplesRef.current.length = 0;
+      }
+
+      // 更新捂耳声学罩与双耳柔和声压/Delay 指示环
       earL.cupShield.visible = st.cupLeft;
       earR.cupShield.visible = st.cupRight;
 
-      const updateHalo = (ear: EarAssembly, rms: number, dPulse: number) => {
+      const updateHalo = (ear: EarOverlayRig, rms: number, dPulse: number) => {
         const hMat = ear.haloMesh.material as THREE.MeshBasicMaterial;
-        hMat.opacity = Math.min(0.75, rms * 0.85);
-        const s = 0.8 + rms * 1.15;
+        hMat.opacity = Math.min(0.68, rms * 0.78);
+        const s = 0.85 + rms * 1.05;
         ear.haloMesh.scale.set(s, s, s);
 
         const dMat = ear.delayRing.material as THREE.MeshBasicMaterial;
-        dMat.opacity = st.delayEnabled ? Math.min(0.85, dPulse * 0.95) : 0;
-        const ds = 0.9 + dPulse * 0.85;
+        dMat.opacity = st.delayEnabled ? Math.min(0.75, dPulse * 0.85) : 0;
+        const ds = 0.92 + dPulse * 0.78;
         ear.delayRing.scale.set(ds, ds, ds);
       };
       updateHalo(earL, m.rmsL, m.delayPulseL);
       updateHalo(earR, m.rmsR, m.delayPulseR);
-
-      // 更新 3D 道具探头球体与硅胶耳分区高亮
-      const engaged =
-        st.interactionMode === 'prop' && (pointerState.down || (st.hoverMode && pointerState.inside));
-      propProbe.visible = pointerState.inside || pointerState.down;
-      propProbe.position.set(pointerState.x, pointerState.y, pointerState.z);
-      const pMat = propProbe.material as THREE.MeshStandardMaterial;
-      pMat.color.set(st.selectedProp.color);
-      pMat.emissive.set(st.selectedProp.color);
-      pMat.emissiveIntensity = engaged ? 0.95 : 0.35;
-      const probeScale = engaged ? 1.15 : 0.78;
-      propProbe.scale.set(probeScale, probeScale, probeScale);
-
-      // 高亮当前命中的 L1 解剖分区（柔和回落）
-      const activeZone = pointerState.inside || pointerState.down ? pointerState.zone : 'air';
-      const activeSide = pointerState.earSide;
-      const zoneKeys: Array<Exclude<PinnaZone, 'air'>> = [
-        'helix',
-        'behind',
-        'concha',
-        'tragus',
-        'lobe',
-        'canal',
-      ];
-      for (const sideObj of [
-        { side: -1, ear: earL },
-        { side: 1, ear: earR },
-      ]) {
-        for (const zk of zoneKeys) {
-          const mat = sideObj.ear.materials[zk];
-          const isHit = activeZone === zk && activeSide === sideObj.side;
-          const targetIntensity = isHit ? (engaged ? 0.55 : 0.28) : 0;
-          mat.emissive.set(PINNA_ZONE_META[zk].color);
-          mat.emissiveIntensity += (targetIntensity - mat.emissiveIntensity) * 0.2;
-        }
-      }
 
       // 更新 3D Motion Looper 空间丝带与幽灵球
       const layers = layersRef.current;
@@ -909,37 +631,6 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
         );
       }
 
-      // 消费音频引擎推送的 3D 声波涟漪事件
-      while (ripplesRef.current.length > 0) {
-        const ev = ripplesRef.current.shift()!;
-        const r = ripplePool[rippleCursor % ripplePool.length];
-        rippleCursor++;
-        r.active = true;
-        r.age = 0;
-        r.maxAge = ev.kind === 'impulse' ? 0.72 : ev.kind === 'grain' ? 0.4 : 0.52;
-        r.grow = ev.kind === 'impulse' ? 5.2 : 2.8;
-        r.mesh.position.set(ev.x, ev.y, ev.z);
-        r.mesh.scale.set(1, 1, 1);
-        r.mat.color.set(ev.color);
-        r.mat.opacity = 0.75 * Math.max(0.35, ev.intensity);
-        r.mesh.visible = true;
-      }
-
-      for (const r of ripplePool) {
-        if (!r.active) continue;
-        r.age += dt;
-        const p = r.age / r.maxAge;
-        if (p >= 1) {
-          r.active = false;
-          r.mesh.visible = false;
-          continue;
-        }
-        r.mesh.lookAt(camera.position);
-        const s = 1 + p * r.grow;
-        r.mesh.scale.set(s, s, s);
-        r.mat.opacity = (1 - p) * (1 - p) * 0.7;
-      }
-
       renderer.render(scene, camera);
 
       if (ts - lastHudTs > 90) {
@@ -968,6 +659,7 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
     rafId = requestAnimationFrame(animate);
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(rafId);
       window.clearInterval(decayTimer);
       resizeObserver.disconnect();
@@ -977,6 +669,9 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
       renderer.domElement.removeEventListener('pointerleave', onPointerLeave);
       renderer.domElement.removeEventListener('contextmenu', onContextMenu);
       controls.dispose();
+      envTarget.dispose();
+      roomEnv.dispose();
+      pmrem.dispose();
       renderer.dispose();
       container.innerHTML = '';
     };
@@ -1080,19 +775,39 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
         <span className="ear-btn-key">E</span>
       </button>
 
+      {/* 模型加载极简提示 */}
+      {!modelLoaded && (
+        <div
+          style={{
+            position: 'absolute',
+            inset: 0,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            pointerEvents: 'none',
+            color: 'var(--text-muted)',
+            fontSize: 12,
+            letterSpacing: '0.06em',
+            zIndex: 4,
+          }}
+        >
+          {modelError ?? '载入 KU 100 棚拍模型中…'}
+        </div>
+      )}
+
       {/* Three.js 3D WebGL 交互舞台 */}
       <div
         ref={containerRef}
         className="stage-interactive"
         style={{
-          cursor: interactionMode === 'orbit' ? 'grab' : 'crosshair',
+          cursor: interactionMode === 'orbit' ? 'grab' : 'default',
         }}
       />
 
       {/* 底部轻提示条 */}
       {!audioReady ? (
         <div className="stage-start-banner">
-          <span>左键刮擦 3D KU100 与硅胶耳分区 · 右键旋转视角 · 滚轮缩放</span>
+          <span>左键刮擦 3D KU 100 与硅胶耳分区 · 右键旋转视角 · 滚轮缩放</span>
           <button type="button" className="btn btn-primary btn-sm" onClick={() => void onStartAudio()}>
             开启双耳声场
           </button>
@@ -1101,7 +816,7 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
         <div className="stage-hint-foot">
           {hud.zone !== 'air'
             ? `${zMeta.label}：${zMeta.acousticNote}`
-            : '左键拖拽定位/刮擦 · 右键拖动旋转 KU100 · 点底部「左耳/右耳特写」微距刮擦耳廓'}
+            : '左键拖拽定位/刮擦 · 右键拖动旋转 KU 100 · 点底部「左耳/右耳特写」微距刮擦耳廓'}
         </div>
       )}
     </main>
