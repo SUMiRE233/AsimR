@@ -1,6 +1,6 @@
 import React from 'react';
 import { Ear, EarOff, Volume2 } from 'lucide-react';
-import { EngineEffectsState } from '../audio/AudioEngine';
+import { EngineEffectsState, ROOM_PRESETS } from '../audio/AudioEngine';
 import { AMBIENCE_OPTIONS } from '../audio/propCatalog';
 
 interface EffectsRackProps {
@@ -118,6 +118,51 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
 
           <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.42 }}>
             高度已由 3D 坐标实时决定：旋转至侧视或耳特写，直接上下拖即可贴耳刮擦耳轮、耳背、耳甲腔、耳屏、耳垂与耳道。
+          </div>
+        </section>
+
+        {/* 真实房间声场 (RWTH Aachen AIR BRIR) */}
+        <section className="rack-section">
+          <div className="rack-header">
+            <span className="rack-title">真实房间声场</span>
+            <span className="rack-sub">Measured BRIR</span>
+          </div>
+
+          <div className="segmented-grid" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
+            {ROOM_PRESETS.map((rm) => (
+              <button
+                key={rm.id}
+                type="button"
+                className={`seg-btn ${effects.roomPreset === rm.id ? 'active' : ''}`}
+                onClick={() => onChangeEffects({ roomPreset: rm.id })}
+                title={rm.note}
+              >
+                {rm.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="slider-row">
+            <div className="slider-label-row">
+              <span>空间反射湿度 (Room Wet)</span>
+              <span className="slider-val tabular">
+                {Math.round(effects.roomMix * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              className="asim-slider"
+              min={0}
+              max={0.85}
+              step={0.01}
+              value={effects.roomMix}
+              onChange={(e) =>
+                onChangeEffects({ roomMix: parseFloat(e.target.value) })
+              }
+            />
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.42 }}>
+            实测亚琛工大 AIR 人头麦脉冲响应（已剥离直达声尖峰），贴耳刮擦自动压干。
           </div>
         </section>
 

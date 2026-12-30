@@ -9,6 +9,15 @@ import { WavEncodeResult, encodeStereoWav } from './wavEncoder';
 import { Ku100HrirTable, loadKu100HrirTable } from './Ku100HrirLoader';
 
 export type SpatialEngineMode = 'ku100_hrir' | 'webaudio_hrtf';
+export type RoomPresetId = 'anechoic' | 'booth' | 'study' | 'stairway' | 'hall';
+
+export const ROOM_PRESETS: Array<{ id: RoomPresetId; label: string; note: string }> = [
+  { id: 'anechoic', label: '消声暗室', note: '纯干声无反射' },
+  { id: 'booth', label: '录音棚', note: '紧凑吸音控制室' },
+  { id: 'study', label: '静谧书房', note: '温暖居家小空间' },
+  { id: 'stairway', label: '瓷砖回廊', note: '通透清亮反射' },
+  { id: 'hall', label: '木质厅堂', note: '宽阔柔和尾音' },
+];
 
 export interface SpatialFrame {
   x: number;           // 3D 右手坐标系米制 X（-X 左耳，+X 右耳）
@@ -23,6 +32,8 @@ export interface SpatialFrame {
 
 export interface EngineEffectsState {
   spatialEngine: SpatialEngineMode;
+  roomPreset: RoomPresetId;
+  roomMix: number;            // 0..0.85
   masterVolume: number;       // 0..1.2
   proximityStrength: number;  // 0..1
   inEarStrength: number;      // 0..1 入耳直耦深度
@@ -72,6 +83,8 @@ export interface ListenerSpaceEval {
 
 export const DEFAULT_EFFECTS: EngineEffectsState = {
   spatialEngine: 'ku100_hrir',
+  roomPreset: 'booth',
+  roomMix: 0.22,
   masterVolume: 0.82,
   proximityStrength: 0.85,
   inEarStrength: 0.95,
@@ -223,6 +236,7 @@ interface VoiceChannel {
   hrtfOutBus: GainNode;
   hrtfGain: GainNode;
   voiceDelaySend: GainNode;
+  voiceRoomSend: GainNode;
   // Path B: 近场 L1 硅胶耳气导 + 结构传导双层直耦通路
   airHP: BiquadFilterNode;
   airLP: BiquadFilterNode;
@@ -265,6 +279,10 @@ export class AudioEngine {
 
   private propDryBus: GainNode | null = null;
   private propDelayBus: GainNode | null = null;
+  private roomSendBus: GainNode | null = null;
+  private roomConvolver: ConvolverNode | null = null;
+  private roomWetGain: GainNode | null = null;
+  private currentRoomLoaded: RoomPresetId = 'anechoic';
   private delaySendGain: GainNode | null = null;
   private delayL: DelayNode | null = null;
   private delayR: DelayNode | null = null;
@@ -493,6 +511,37 @@ export class AudioEngine {
     delayWetGain.connect(preCupBus);
     ambienceGain.connect(preCupBus);
 
+    // 真实房间双耳脉冲响应卷积（Aachen AIR BRIR, normalize=false 保持等响度切换）
+    const roomSendBus = ctx.createGain();
+    roomSendBus.gain.value = 1.0;
+    const roomSplit = ctx.createChannelSplitter(2);
+    const roomMerge = ctx.createChannelMerger(2);
+    const xDelayL = ctx.createDelay(0.01);
+    const xDelayR = ctx.createDelay(0.01);
+    xDelayL.delayTime.value = 0.00035;
+    xDelayR.delayTime.value = 0.00035;
+    const xGainL = ctx.createGain();
+    const xGainR = ctx.createGain();
+    xGainL.gain.value = 0.18;
+    xGainR.gain.value = 0.18;
+    roomSendBus.connect(roomSplit);
+    roomSplit.connect(roomMerge, 0, 0);
+    roomSplit.connect(roomMerge, 1, 1);
+    roomSplit.connect(xDelayL, 0);
+    xDelayL.connect(xGainL);
+    xGainL.connect(roomMerge, 0, 1);
+    roomSplit.connect(xDelayR, 1);
+    xDelayR.connect(xGainR);
+    xGainR.connect(roomMerge, 0, 0);
+
+    const roomConvolver = ctx.createConvolver();
+    roomConvolver.normalize = false;
+    const roomWetGain = ctx.createGain();
+    roomWetGain.gain.value = 0.0;
+    roomMerge.connect(roomConvolver);
+    roomConvolver.connect(roomWetGain);
+    roomWetGain.connect(preCupBus);
+
     // 独立左右耳捂耳通道
     const splitter = ctx.createChannelSplitter(2);
     const merger = ctx.createChannelMerger(2);
@@ -534,6 +583,9 @@ export class AudioEngine {
 
     this.propDryBus = propDryBus;
     this.propDelayBus = propDelayBus;
+    this.roomSendBus = roomSendBus;
+    this.roomConvolver = roomConvolver;
+    this.roomWetGain = roomWetGain;
     this.delaySendGain = delaySendGain;
     this.delayL = delayL;
     this.delayR = delayR;
@@ -657,6 +709,10 @@ export class AudioEngine {
     }
     urls.add('/audio/ambience_rain_loop.wav');
     urls.add('/audio/ambience_campfire_loop.wav');
+    urls.add('/acoustics/brir_booth.wav');
+    urls.add('/acoustics/brir_study.wav');
+    urls.add('/acoustics/brir_stairway.wav');
+    urls.add('/acoustics/brir_hall.wav');
     const list = [...urls];
     const batchSize = 2;
     for (let i = 0; i < list.length; i += batchSize) {
@@ -765,6 +821,27 @@ export class AudioEngine {
         : next.ambienceVolume * 0.65;
     this.ambienceGain?.gain.setTargetAtTime(ambTarget, now, 0.08);
     void this.updateAmbienceSource();
+    void this.updateRoomConvolver(next.roomPreset, next.roomMix);
+  }
+
+  private async updateRoomConvolver(preset: RoomPresetId, mix: number): Promise<void> {
+    if (!this.ctx || !this.roomConvolver || !this.roomWetGain) return;
+    if (preset === 'anechoic' || mix <= 0.001) {
+      this.currentRoomLoaded = preset;
+      this.roomWetGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.045);
+      return;
+    }
+    if (this.currentRoomLoaded === preset && this.roomConvolver.buffer) {
+      this.roomWetGain.gain.setTargetAtTime(mix, this.ctx.currentTime, 0.045);
+      return;
+    }
+    const buf = await this.loadBuffer(`/acoustics/brir_${preset}.wav`);
+    if (!buf || !this.ctx || !this.roomConvolver || !this.roomWetGain) return;
+    if (this.effects.roomPreset !== preset) return;
+    this.roomWetGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.015);
+    this.roomConvolver.buffer = buf;
+    this.currentRoomLoaded = preset;
+    this.roomWetGain.gain.setTargetAtTime(this.effects.roomMix, this.ctx.currentTime, 0.065);
   }
 
   private async updateAmbienceSource(): Promise<void> {
@@ -915,6 +992,9 @@ export class AudioEngine {
     const voiceDelaySend = ctx.createGain();
     voiceDelaySend.gain.value = 1.0;
 
+    const voiceRoomSend = ctx.createGain();
+    voiceRoomSend.gain.value = 0.65;
+
     // Path B: 近场 L1 硅胶耳「气导 + 硅胶结构传导」双层直耦通路
     const airHP = ctx.createBiquadFilter();
     airHP.type = 'highpass';
@@ -987,6 +1067,10 @@ export class AudioEngine {
     hrtfGain.connect(dryBus);
     hrtfGain.connect(voiceDelaySend);
     voiceDelaySend.connect(delayBus);
+    if (this.roomSendBus) {
+      hrtfGain.connect(voiceRoomSend);
+      voiceRoomSend.connect(this.roomSendBus);
+    }
 
     // 连接 Path B 气导层
     proxAir.connect(airHP);
@@ -1025,6 +1109,7 @@ export class AudioEngine {
       hrtfOutBus,
       hrtfGain,
       voiceDelaySend,
+      voiceRoomSend,
       airHP,
       airLP,
       cavityPeak,
@@ -1103,6 +1188,7 @@ export class AudioEngine {
       v.hrtfOutBus.disconnect();
       v.hrtfGain.disconnect();
       v.voiceDelaySend.disconnect();
+      v.voiceRoomSend.disconnect();
       v.airHP.disconnect();
       v.airLP.disconnect();
       v.cavityPeak.disconnect();
@@ -1175,6 +1261,10 @@ export class AudioEngine {
     // 入耳 / 贴耳回声自动闪避
     const duckFactor = ev.zone === 'air' ? canalWeight * 0.95 : Math.max(canalWeight * 0.95, zd.delayDuck * ev.contactDepth * inEarStr);
     v.voiceDelaySend.gain.setTargetAtTime(Math.max(0.05, 1 - duckFactor), now, 0.028);
+
+    // 真实房间反射近场干湿物理：越贴耳越干（避免贴耳刮擦染上远场混响）
+    const roomSendLevel = (1 - d * 0.94) * Math.min(1.25, 0.45 + ev.minEarDistMeters * 2.2);
+    v.voiceRoomSend.gain.setTargetAtTime(roomSendLevel, now, 0.032);
 
     // L1 气导 + 硅胶结构传导双层滤波插值
     const activeZ = ev.zone === 'air' ? 0 : zoneStrength * Math.max(0.4, ev.contactDepth);

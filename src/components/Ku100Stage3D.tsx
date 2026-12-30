@@ -15,6 +15,7 @@ import {
 import {
   MeterSnapshot,
   RippleEvent,
+  RoomPresetId,
   evaluate3DListenerSpace,
   resolvePublicAssetUrl,
 } from '../audio/AudioEngine';
@@ -47,6 +48,7 @@ interface Ku100Stage3DProps {
   cupLeft: boolean;
   cupRight: boolean;
   delayEnabled: boolean;
+  roomPreset?: RoomPresetId;
   layersRef: React.MutableRefObject<MotionLoopLayer[]>;
   metersRef: React.MutableRefObject<MeterSnapshot>;
   ripplesRef: React.MutableRefObject<RippleEvent[]>;
@@ -61,6 +63,52 @@ interface Ku100Stage3DProps {
 type CameraPresetId = 'overview' | 'left_ear' | 'right_ear' | 'back';
 
 const STAND_FLOOR_Y = -0.2131;
+
+const ROOM_STAGE_MOOD: Record<
+  RoomPresetId,
+  { bg: string; keyHex: number; fillHex: number; rimHex: number; hemiSky: number; envInt: number }
+> = {
+  anechoic: {
+    bg: 'radial-gradient(circle at 50% 50%, #14161b 0%, #0b0d10 58%, #060709 100%)',
+    keyHex: 0xf4eee8,
+    fillHex: 0xdce4ee,
+    rimHex: 0xc8d0dc,
+    hemiSky: 0xe6e8ec,
+    envInt: 0.62,
+  },
+  booth: {
+    bg: 'radial-gradient(circle at 50% 50%, #1a1815 0%, #0f1013 58%, #090a0c 100%)',
+    keyHex: 0xffebd6,
+    fillHex: 0xebf1f7,
+    rimHex: 0xffe0be,
+    hemiSky: 0xf2efe9,
+    envInt: 0.72,
+  },
+  study: {
+    bg: 'radial-gradient(circle at 50% 50%, #1b1a16 0%, #10110f 58%, #090a09 100%)',
+    keyHex: 0xffe4bc,
+    fillHex: 0xe3e8de,
+    rimHex: 0xe8c996,
+    hemiSky: 0xedeade,
+    envInt: 0.76,
+  },
+  stairway: {
+    bg: 'radial-gradient(circle at 50% 50%, #151c22 0%, #0d1116 58%, #070a0d 100%)',
+    keyHex: 0xe6f0fa,
+    fillHex: 0xcbe0f2,
+    rimHex: 0x9ec6de,
+    hemiSky: 0xdceaf6,
+    envInt: 0.84,
+  },
+  hall: {
+    bg: 'radial-gradient(circle at 50% 50%, #201812 0%, #120f0d 58%, #090706 100%)',
+    keyHex: 0xffd9a8,
+    fillHex: 0xeadfce,
+    rimHex: 0xe8a968,
+    hemiSky: 0xf0e2cf,
+    envInt: 0.78,
+  },
+};
 
 const CAMERA_PRESETS: Record<
   CameraPresetId,
@@ -138,6 +186,7 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
   cupLeft,
   cupRight,
   delayEnabled,
+  roomPreset = 'booth',
   layersRef,
   metersRef,
   ripplesRef,
@@ -151,6 +200,13 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const moodLightsRef = useRef<{
+    scene: THREE.Scene;
+    hemi: THREE.HemisphereLight;
+    key: THREE.DirectionalLight;
+    fill: THREE.DirectionalLight;
+    rim: THREE.DirectionalLight;
+  } | null>(null);
 
   const [modelLoaded, setModelLoaded] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
@@ -286,6 +342,8 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
     const rimLight = new THREE.DirectionalLight(0xffe0be, 1.15);
     rimLight.position.set(0.42, 0.26, -0.32);
     scene.add(rimLight);
+
+    moodLightsRef.current = { scene, hemi, key: keyLight, fill: frontFill, rim: rimLight };
 
     // 地面参考圆环与柔和阴影承接圆盘
     const shadowFloor = new THREE.Mesh(
@@ -673,9 +731,32 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
       roomEnv.dispose();
       pmrem.dispose();
       renderer.dispose();
+      moodLightsRef.current = null;
       container.innerHTML = '';
     };
   }, [layersRef, metersRef, ripplesRef]);
+
+  // 切换真实房间 BRIR 时同步微调 3D 舞台色温与环境光氛围
+  useEffect(() => {
+    const ml = moodLightsRef.current;
+    if (!ml) return;
+    const mood = ROOM_STAGE_MOOD[roomPreset] ?? ROOM_STAGE_MOOD.booth;
+    const tweenColor = (c: THREE.Color, hex: number) => {
+      const tgt = new THREE.Color(hex);
+      gsap.to(c, { r: tgt.r, g: tgt.g, b: tgt.b, duration: 0.65, ease: 'power2.out' });
+    };
+    tweenColor(ml.key.color, mood.keyHex);
+    tweenColor(ml.fill.color, mood.fillHex);
+    tweenColor(ml.rim.color, mood.rimHex);
+    tweenColor(ml.hemi.color, mood.hemiSky);
+    if ('environmentIntensity' in ml.scene) {
+      gsap.to(ml.scene as THREE.Scene & { environmentIntensity: number }, {
+        environmentIntensity: mood.envInt,
+        duration: 0.65,
+        ease: 'power2.out',
+      });
+    }
+  }, [roomPreset]);
 
   const zMeta = PINNA_ZONE_META[hud.zone];
   const zoneLabel =
@@ -684,7 +765,10 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
       : `${hud.earSide < 0 ? '左耳' : '右耳'} · ${zMeta.label}`;
 
   return (
-    <main className="stage-wrap">
+    <main
+      className="stage-wrap"
+      style={{ background: (ROOM_STAGE_MOOD[roomPreset] ?? ROOM_STAGE_MOOD.booth).bg }}
+    >
       {/* 顶部 3D 坐标与 L1 解剖分区遥测 */}
       <div className="stage-hud-top">
         <div className="hud-readout tabular">

@@ -416,6 +416,7 @@ export function App() {
           cupLeft={effects.cupLeft}
           cupRight={effects.cupRight}
           delayEnabled={effects.delayEnabled}
+          roomPreset={effects.roomPreset}
           layersRef={layersRef}
           metersRef={metersRef}
           ripplesRef={ripplesRef}
