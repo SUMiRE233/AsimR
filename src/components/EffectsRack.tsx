@@ -47,6 +47,27 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
           <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.42 }}>
             0.25–1.5m 消声室 KU100 实测 FIR 卷积 + L1 贴耳/耳道直耦混合，可实时 A/B 对比。
           </div>
+
+          <div className="rack-header" style={{ marginTop: 4 }}>
+            <span className="rack-title" style={{ fontSize: 11 }}>音源纹理合成</span>
+            <span className="rack-sub">Texture Synth</span>
+          </div>
+          <div className="segmented-grid">
+            <button
+              type="button"
+              className={`seg-btn ${effects.textureMode === 'granular' ? 'active' : ''}`}
+              onClick={() => onChangeEffects({ textureMode: 'granular' })}
+            >
+              无限颗粒重构
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${effects.textureMode === 'loop' ? 'active' : ''}`}
+              onClick={() => onChangeEffects({ textureMode: 'loop' })}
+            >
+              原始采样循环
+            </button>
+          </div>
         </section>
 
         {/* 近讲与 L1 硅胶耳廓分区声学 */}

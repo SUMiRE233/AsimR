@@ -7,8 +7,10 @@ import {
 } from './pinnaZones';
 import { WavEncodeResult, encodeStereoWav } from './wavEncoder';
 import { Ku100HrirTable, loadKu100HrirTable } from './Ku100HrirLoader';
+import { GranularVoicePlayer } from './GranularTexturePlayer';
 
 export type SpatialEngineMode = 'ku100_hrir' | 'webaudio_hrtf';
+export type TextureSynthMode = 'granular' | 'loop';
 export type RoomPresetId = 'anechoic' | 'booth' | 'study' | 'stairway' | 'hall';
 
 export const ROOM_PRESETS: Array<{ id: RoomPresetId; label: string; note: string }> = [
@@ -32,6 +34,7 @@ export interface SpatialFrame {
 
 export interface EngineEffectsState {
   spatialEngine: SpatialEngineMode;
+  textureMode: TextureSynthMode;
   roomPreset: RoomPresetId;
   roomMix: number;            // 0..0.85
   masterVolume: number;       // 0..1.2
@@ -83,6 +86,7 @@ export interface ListenerSpaceEval {
 
 export const DEFAULT_EFFECTS: EngineEffectsState = {
   spatialEngine: 'ku100_hrir',
+  textureMode: 'granular',
   roomPreset: 'booth',
   roomMix: 0.22,
   masterVolume: 0.82,
@@ -225,6 +229,9 @@ interface VoiceChannel {
   prop: PropDefinition;
   inputGain: GainNode;
   loopGain: GainNode;
+  rawLoopGate: GainNode;
+  granularGate: GainNode;
+  granularPlayer: GranularVoicePlayer | null;
   filter: BiquadFilterNode;
   proxLow: BiquadFilterNode;
   proxAir: BiquadFilterNode;
@@ -806,11 +813,16 @@ export class AudioEngine {
     this.applyCupChain(this.cupLeftChain, next.cupLeft, now);
     this.applyCupChain(this.cupRightChain, next.cupRight, now);
 
-    // 平滑切换 KU100 实测近场 FIR ⇄ 标准 Web Audio HRTF
+    // 平滑切换 KU100 实测近场 FIR ⇄ 标准 Web Audio HRTF 与颗粒重构 ⇄ 原始循环
     for (const v of this.voices.values()) {
       const useKu100 = next.spatialEngine === 'ku100_hrir' && v.ku100Node !== null && this.ku100Table !== null;
       v.ku100ModeGain.gain.setTargetAtTime(useKu100 ? 1.0 : 0.0, now, 0.025);
       v.webHrtfModeGain.gain.setTargetAtTime(useKu100 ? 0.0 : 1.0, now, 0.025);
+
+      const useGranular = next.textureMode === 'granular' && v.granularPlayer !== null;
+      v.granularGate.gain.setTargetAtTime(useGranular ? 1.0 : 0.0, now, 0.03);
+      v.rawLoopGate.gain.setTargetAtTime(useGranular ? 0.0 : 1.0, now, 0.03);
+      v.granularPlayer?.setEnabled(next.textureMode === 'granular');
     }
 
     const ambTarget =
@@ -926,6 +938,22 @@ export class AudioEngine {
 
     const loopGain = ctx.createGain();
     loopGain.gain.value = 0.0;
+
+    const useGranularInit = this.effects.textureMode === 'granular';
+    const rawLoopGate = ctx.createGain();
+    rawLoopGate.gain.value = useGranularInit ? 0.0 : 1.0;
+    const granularGate = ctx.createGain();
+    granularGate.gain.value = useGranularInit ? 1.0 : 0.0;
+    rawLoopGate.connect(loopGain);
+    granularGate.connect(loopGain);
+
+    const isRhythmicProp = prop.id === 'cat_purr' || prop.id === 'soft_breath';
+    const granularPlayer = prop.loopUrl
+      ? new GranularVoicePlayer(ctx, granularGate, isRhythmicProp)
+      : null;
+    if (granularPlayer) {
+      granularPlayer.setEnabled(useGranularInit);
+    }
 
     const filter = ctx.createBiquadFilter();
     filter.type = prop.filterType;
@@ -1099,6 +1127,9 @@ export class AudioEngine {
       prop,
       inputGain,
       loopGain,
+      rawLoopGate,
+      granularGate,
+      granularPlayer,
       filter,
       proxLow,
       proxAir,
@@ -1148,8 +1179,11 @@ export class AudioEngine {
         src.buffer = buf;
         src.loop = true;
         src.start(0, Math.random() * Math.max(0.1, buf.duration - 0.1));
-        src.connect(loopGain);
+        src.connect(rawLoopGate);
         voice.loopSource = src;
+        if (voice.granularPlayer) {
+          voice.granularPlayer.setBuffer(buf, isRhythmicProp);
+        }
       }
     }
 
@@ -1176,6 +1210,11 @@ export class AudioEngine {
         v.loopSource.stop();
         v.loopSource.disconnect();
       }
+      if (v.granularPlayer) {
+        v.granularPlayer.dispose();
+      }
+      v.rawLoopGate.disconnect();
+      v.granularGate.disconnect();
       v.loopGain.disconnect();
       v.filter.disconnect();
       v.inputGain.disconnect();
@@ -1211,6 +1250,7 @@ export class AudioEngine {
     const v = this.voices.get(voiceId);
     if (!v || !this.ctx) return;
     v.loopGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.055);
+    v.granularPlayer?.deactivate();
   }
 
   private applySpatialRouting(
@@ -1341,6 +1381,7 @@ export class AudioEngine {
 
     if (!frame.active) {
       v.loopGain.gain.setTargetAtTime(0, now, 0.06);
+      v.granularPlayer?.deactivate();
       v.accumDist = 0;
       return;
     }
@@ -1367,9 +1408,17 @@ export class AudioEngine {
       );
       v.loopGain.gain.setTargetAtTime(targetGain, now, targetGain > 0.05 ? 0.024 : 0.055);
       v.filter.frequency.setTargetAtTime(targetFreq, now, 0.028);
+      const rate = 0.94 + movingBoost * 0.14 + proxAmp * 0.03;
       if (v.loopSource) {
-        const rate = 0.94 + movingBoost * 0.14 + proxAmp * 0.03;
         v.loopSource.playbackRate.setTargetAtTime(rate, now, 0.05);
+      }
+      if (v.granularPlayer) {
+        v.granularPlayer.update({
+          active: targetGain > 0.02,
+          movingBoost,
+          proxAmp,
+          playbackRate: rate,
+        });
       }
       if (movingBoost > 0.24 && now - v.lastGrainTime > 0.14) {
         v.lastGrainTime = now;
@@ -1387,6 +1436,14 @@ export class AudioEngine {
         now,
         0.03
       );
+      if (v.granularPlayer) {
+        v.granularPlayer.update({
+          active: targetGain > 0.02,
+          movingBoost,
+          proxAmp,
+          playbackRate: 0.96 + movingBoost * 0.08,
+        });
+      }
       v.accumDist += movedMeters;
       const stepMeters = (v.prop.triggerDistance ?? 0.13) * 0.28;
       if (v.accumDist >= stepMeters && now - v.lastTriggerTime > 0.095) {
@@ -1410,6 +1467,14 @@ export class AudioEngine {
         v.prop.filterBaseHz + proxAmp * 2600 + movingBoost * v.prop.filterSpeedHz
       );
       v.filter.frequency.setTargetAtTime(targetFreq, now, 0.035);
+      if (v.granularPlayer) {
+        v.granularPlayer.update({
+          active: targetGain > 0.02,
+          movingBoost,
+          proxAmp,
+          playbackRate: 0.95 + movingBoost * 0.10 + proxAmp * 0.03,
+        });
+      }
 
       const grainInterval = v.prop.grainFast
         ? Math.max(0.085, 0.36 - proxAmp * 0.21 - movingBoost * 0.1)
