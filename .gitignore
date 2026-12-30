@@ -3,6 +3,7 @@ dist/
 dist-ssr/
 scripts/.audio_cache/
 scripts/.model_cache/
+scripts/.hrir_cache/
 *.local
 .env
 .env.*

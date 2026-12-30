@@ -17,11 +17,38 @@ export const EffectsRack: React.FC<EffectsRackProps> = ({
       <div className="panel-header">
         <span className="panel-title">人头麦声学链 · DSP</span>
         <span className="tabular" style={{ fontSize: 10, color: 'var(--sage)' }}>
-          3D HRTF · 48kHz
+          {effects.spatialEngine === 'ku100_hrir' ? 'KU100 FIR · 48kHz' : 'Web HRTF · 48kHz'}
         </span>
       </div>
 
       <div className="panel-scroll">
+        {/* 双耳空间引擎 A/B */}
+        <section className="rack-section">
+          <div className="rack-header">
+            <span className="rack-title">双耳空间引擎</span>
+            <span className="rack-sub">Spatial Core</span>
+          </div>
+          <div className="segmented-grid">
+            <button
+              type="button"
+              className={`seg-btn ${effects.spatialEngine === 'ku100_hrir' ? 'active' : ''}`}
+              onClick={() => onChangeEffects({ spatialEngine: 'ku100_hrir' })}
+            >
+              KU100 实测近场
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${effects.spatialEngine === 'webaudio_hrtf' ? 'active' : ''}`}
+              onClick={() => onChangeEffects({ spatialEngine: 'webaudio_hrtf' })}
+            >
+              标准 Web HRTF
+            </button>
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.42 }}>
+            0.25–1.5m 消声室 KU100 实测 FIR 卷积 + L1 贴耳/耳道直耦混合，可实时 A/B 对比。
+          </div>
+        </section>
+
         {/* 近讲与 L1 硅胶耳廓分区声学 */}
         <section className="rack-section">
           <div className="rack-header">

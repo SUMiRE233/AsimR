@@ -6,6 +6,9 @@ import {
   inferPinnaZoneFrom3D,
 } from './pinnaZones';
 import { WavEncodeResult, encodeStereoWav } from './wavEncoder';
+import { Ku100HrirTable, loadKu100HrirTable } from './Ku100HrirLoader';
+
+export type SpatialEngineMode = 'ku100_hrir' | 'webaudio_hrtf';
 
 export interface SpatialFrame {
   x: number;           // 3D 右手坐标系米制 X（-X 左耳，+X 右耳）
@@ -19,6 +22,7 @@ export interface SpatialFrame {
 }
 
 export interface EngineEffectsState {
+  spatialEngine: SpatialEngineMode;
   masterVolume: number;       // 0..1.2
   proximityStrength: number;  // 0..1
   inEarStrength: number;      // 0..1 入耳直耦深度
@@ -67,6 +71,7 @@ export interface ListenerSpaceEval {
 }
 
 export const DEFAULT_EFFECTS: EngineEffectsState = {
+  spatialEngine: 'ku100_hrir',
   masterVolume: 0.82,
   proximityStrength: 0.85,
   inEarStrength: 0.95,
@@ -210,8 +215,12 @@ interface VoiceChannel {
   filter: BiquadFilterNode;
   proxLow: BiquadFilterNode;
   proxAir: BiquadFilterNode;
-  // Path A: 耳外远场 3D HRTF 通路
+  // Path A: 耳外远场 3D 双耳通路（KU100 实测近场 FIR ⇄ 标准 Web Audio HRTF）
   panner: PannerNode;
+  ku100Node: AudioWorkletNode | null;
+  ku100ModeGain: GainNode;
+  webHrtfModeGain: GainNode;
+  hrtfOutBus: GainNode;
   hrtfGain: GainNode;
   voiceDelaySend: GainNode;
   // Path B: 近场 L1 硅胶耳气导 + 结构传导双层直耦通路
@@ -290,6 +299,8 @@ export class AudioEngine {
   private recStartCallback: (() => void) | null = null;
   private recStopResolve: ((res: WavEncodeResult) => void) | null = null;
   private workletReady = false;
+  private hrirWorkletReady = false;
+  private ku100Table: Ku100HrirTable | null = null;
 
   private voices = new Map<string, VoiceChannel>();
   private propsById = new Map<string, PropDefinition>();
@@ -328,6 +339,10 @@ export class AudioEngine {
 
   public get workletSupported(): boolean {
     return this.workletReady;
+  }
+
+  public get ku100HrirReady(): boolean {
+    return this.hrirWorkletReady && this.ku100Table !== null;
   }
 
   public registerProp(prop: PropDefinition): void {
@@ -396,6 +411,15 @@ export class AudioEngine {
         } catch (err) {
           console.warn('[AsimR] AudioWorklet 初始化失败，无损内录不可用：', err);
           this.workletReady = false;
+        }
+
+        try {
+          await ctx.audioWorklet.addModule(resolvePublicAssetUrl('/worklets/ku100-hrir-worklet.js'));
+          this.hrirWorkletReady = true;
+          void this.initKu100HrirTable();
+        } catch (err) {
+          console.warn('[AsimR] KU100 NF-HRIR Worklet 初始化失败，回退标准 Web HRTF：', err);
+          this.hrirWorkletReady = false;
         }
       }
 
@@ -593,6 +617,37 @@ export class AudioEngine {
     return buf;
   }
 
+  private async initKu100HrirTable(): Promise<void> {
+    const table = await loadKu100HrirTable(resolvePublicAssetUrl);
+    if (!table || !this.ctx) return;
+    this.ku100Table = table;
+    const now = this.ctx.currentTime;
+    for (const v of this.voices.values()) {
+      if (v.ku100Node) {
+        this.pushTableToWorklet(v.ku100Node, table);
+        const useKu100 = this.effects.spatialEngine === 'ku100_hrir';
+        v.ku100ModeGain.gain.setTargetAtTime(useKu100 ? 1.0 : 0.0, now, 0.025);
+        v.webHrtfModeGain.gain.setTargetAtTime(useKu100 ? 0.0 : 1.0, now, 0.025);
+      }
+    }
+  }
+
+  private pushTableToWorklet(node: AudioWorkletNode, table: Ku100HrirTable): void {
+    const dirsCopy = table.dirs.slice(0);
+    const irCopy = table.irData.slice(0);
+    node.port.postMessage(
+      {
+        type: 'table',
+        taps: table.taps,
+        radii: table.radii,
+        dirCount: table.dirCount,
+        dirs: dirsCopy,
+        irData: irCopy,
+      },
+      [dirsCopy.buffer, irCopy.buffer]
+    );
+  }
+
   private async preloadAllBuiltin(): Promise<void> {
     await new Promise((r) => setTimeout(r, 1500));
     const urls = new Set<string>();
@@ -694,6 +749,13 @@ export class AudioEngine {
 
     this.applyCupChain(this.cupLeftChain, next.cupLeft, now);
     this.applyCupChain(this.cupRightChain, next.cupRight, now);
+
+    // 平滑切换 KU100 实测近场 FIR ⇄ 标准 Web Audio HRTF
+    for (const v of this.voices.values()) {
+      const useKu100 = next.spatialEngine === 'ku100_hrir' && v.ku100Node !== null && this.ku100Table !== null;
+      v.ku100ModeGain.gain.setTargetAtTime(useKu100 ? 1.0 : 0.0, now, 0.025);
+      v.webHrtfModeGain.gain.setTargetAtTime(useKu100 ? 0.0 : 1.0, now, 0.025);
+    }
 
     const ambTarget =
       next.ambienceType === 'off'
@@ -803,7 +865,7 @@ export class AudioEngine {
     proxAir.frequency.value = 9500;
     proxAir.gain.value = 0;
 
-    // Path A: 耳外远场 3D HRTF 通路
+    // Path A: 耳外远场 3D 双耳通路（KU100 实测近场 FIR ⇄ 标准 Web Audio HRTF 并行无缝切换）
     const panner = ctx.createPanner();
     panner.panningModel = 'HRTF';
     panner.distanceModel = 'inverse';
@@ -815,6 +877,37 @@ export class AudioEngine {
     panner.positionX.value = 0.25;
     panner.positionY.value = 0;
     panner.positionZ.value = -0.18;
+
+    let ku100Node: AudioWorkletNode | null = null;
+    if (this.hrirWorkletReady) {
+      try {
+        ku100Node = new AudioWorkletNode(ctx, 'ku100-hrir-processor', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+          channelCount: 1,
+          channelCountMode: 'explicit',
+        });
+        if (this.ku100Table) {
+          this.pushTableToWorklet(ku100Node, this.ku100Table);
+        }
+      } catch (err) {
+        console.warn('[AsimR] 创建 KU100 HRIR 节点失败：', err);
+        ku100Node = null;
+      }
+    }
+
+    const useKu100Init =
+      this.effects.spatialEngine === 'ku100_hrir' &&
+      ku100Node !== null &&
+      this.ku100Table !== null;
+
+    const ku100ModeGain = ctx.createGain();
+    ku100ModeGain.gain.value = useKu100Init ? 1.0 : 0.0;
+    const webHrtfModeGain = ctx.createGain();
+    webHrtfModeGain.gain.value = useKu100Init ? 0.0 : 1.0;
+    const hrtfOutBus = ctx.createGain();
+    hrtfOutBus.gain.value = 1.0;
 
     const hrtfGain = ctx.createGain();
     hrtfGain.gain.value = 1.0;
@@ -881,9 +974,16 @@ export class AudioEngine {
     inputGain.connect(proxLow);
     proxLow.connect(proxAir);
 
-    // 连接 Path A
+    // 连接 Path A（标准 Web HRTF 与 KU100 实测近场 FIR 并行汇入 hrtfOutBus）
     proxAir.connect(panner);
-    panner.connect(hrtfGain);
+    panner.connect(webHrtfModeGain);
+    webHrtfModeGain.connect(hrtfOutBus);
+    if (ku100Node) {
+      proxAir.connect(ku100Node);
+      ku100Node.connect(ku100ModeGain);
+      ku100ModeGain.connect(hrtfOutBus);
+    }
+    hrtfOutBus.connect(hrtfGain);
     hrtfGain.connect(dryBus);
     hrtfGain.connect(voiceDelaySend);
     voiceDelaySend.connect(delayBus);
@@ -919,6 +1019,10 @@ export class AudioEngine {
       proxLow,
       proxAir,
       panner,
+      ku100Node,
+      ku100ModeGain,
+      webHrtfModeGain,
+      hrtfOutBus,
       hrtfGain,
       voiceDelaySend,
       airHP,
@@ -993,6 +1097,10 @@ export class AudioEngine {
       v.proxLow.disconnect();
       v.proxAir.disconnect();
       v.panner.disconnect();
+      if (v.ku100Node) v.ku100Node.disconnect();
+      v.ku100ModeGain.disconnect();
+      v.webHrtfModeGain.disconnect();
+      v.hrtfOutBus.disconnect();
       v.hrtfGain.disconnect();
       v.voiceDelaySend.disconnect();
       v.airHP.disconnect();
@@ -1028,6 +1136,16 @@ export class AudioEngine {
     v.panner.positionX.setTargetAtTime(ev.hrtfX, now, 0.014);
     v.panner.positionY.setTargetAtTime(ev.hrtfY, now, 0.014);
     v.panner.positionZ.setTargetAtTime(ev.hrtfZ, now, 0.014);
+    if (v.ku100Node) {
+      v.ku100Node.port.postMessage({ type: 'pos', x: ev.hrtfX, y: ev.hrtfY, z: ev.hrtfZ });
+    }
+
+    const useKu100 =
+      this.effects.spatialEngine === 'ku100_hrir' &&
+      v.ku100Node !== null &&
+      this.ku100Table !== null;
+    v.ku100ModeGain.gain.setTargetAtTime(useKu100 ? 1.0 : 0.0, now, 0.025);
+    v.webHrtfModeGain.gain.setTargetAtTime(useKu100 ? 0.0 : 1.0, now, 0.025);
 
     v.currentProx = ev.proxFactor;
     v.currentZone = ev.zone;
@@ -1044,8 +1162,9 @@ export class AudioEngine {
     const d = Math.max(canalWeight, pinnaContactWeight * Math.max(0.35, inEarStr));
     v.currentInEar = canalWeight;
 
-    // 抑制远场低频串耳，把贴膜低频交给 Path B 纯单侧输出
-    v.proxLow.gain.setTargetAtTime(proxAmp * 6.5 * (1 - d * 0.85), now, 0.025);
+    // 抑制远场低频串耳，把贴膜低频交给 Path B 纯单侧输出；实测 KU100 近场已含低频绕射故自由场低频补偿收敛至 0.35
+    const freeFieldProxScale = useKu100 && ev.minEarDistMeters >= 0.2 ? 0.35 : 1.0;
+    v.proxLow.gain.setTargetAtTime(proxAmp * 6.5 * freeFieldProxScale * (1 - d * 0.85), now, 0.025);
     v.proxAir.gain.setTargetAtTime(proxAmp * 5.2 * (1 - d * 0.45), now, 0.025);
 
     // 等功率交叉淡化：耳外 HRTF ⇄ 近场耳廓/耳道直耦

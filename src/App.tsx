@@ -378,7 +378,7 @@ export function App() {
               {isRecordingWav
                 ? 'REC · 48kHz / 24-bit WAV'
                 : audioReady
-                ? 'ENGINE LIVE · 3D HRTF / L1'
+                ? `ENGINE LIVE · ${effects.spatialEngine === 'ku100_hrir' ? 'KU100 NF-HRIR' : 'Web HRTF'} / L1`
                 : 'STANDBY · 点击舞台激活'}
             </span>
           </div>
