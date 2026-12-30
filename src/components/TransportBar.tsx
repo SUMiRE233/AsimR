@@ -9,8 +9,14 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  Wand2,
 } from 'lucide-react';
 import { MAX_LOOPER_LAYERS, MotionLoopLayer } from '../looper/MotionLooper';
+import {
+  AUTO_SESSION_PROGRAMS,
+  AutoSessionIntensity,
+  AutoSessionProgramId,
+} from '../looper/AutoSessionDirector';
 import { WavEncodeResult, formatBytes, formatDuration } from '../audio/wavEncoder';
 
 interface TransportBarProps {
@@ -18,12 +24,19 @@ interface TransportBarProps {
   meterR: number;
   layers: MotionLoopLayer[];
   loopArmState: 'idle' | 'armed' | 'recording';
+  autoRunning: boolean;
+  autoProgram: AutoSessionProgramId;
+  autoIntensity: AutoSessionIntensity;
+  autoStatusText: string;
   isRecordingWav: boolean;
   recDurationSec: number;
   recByteEst: number;
   lastWav: WavEncodeResult | null;
   lastWavName: string;
   muted: boolean;
+  onToggleAutoSession: () => void;
+  onChangeAutoProgram: (id: AutoSessionProgramId) => void;
+  onChangeAutoIntensity: (val: AutoSessionIntensity) => void;
   onToggleArmLoop: () => void;
   onLoadDemoPreset: () => void;
   onToggleLayerPlay: (id: string) => void;
@@ -37,12 +50,19 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   meterR,
   layers,
   loopArmState,
+  autoRunning,
+  autoProgram,
+  autoIntensity,
+  autoStatusText,
   isRecordingWav,
   recDurationSec,
   recByteEst,
   lastWav,
   lastWavName,
   muted,
+  onToggleAutoSession,
+  onChangeAutoProgram,
+  onChangeAutoIntensity,
   onToggleArmLoop,
   onLoadDemoPreset,
   onToggleLayerPlay,
@@ -101,6 +121,49 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             ? '落笔开始录制...'
             : `录轨迹 (${layers.length}/${MAX_LOOPER_LAYERS})`}
         </button>
+
+        <button
+          type="button"
+          className={`btn btn-sm ${autoRunning ? 'btn-active' : ''}`}
+          onClick={onToggleAutoSession}
+          title="行为树 + OU 随机微颤驱动的 3D 连续 ASMR 自动演奏（零 API）"
+        >
+          <Wand2 size={13} />
+          {autoRunning ? '停止自动' : '自动演奏'}
+        </button>
+
+        <select
+          className="mini-select"
+          value={autoProgram}
+          onChange={(e) => onChangeAutoProgram(e.target.value as AutoSessionProgramId)}
+          aria-label="自动演奏节目单"
+          title="自动演奏节目单"
+        >
+          {AUTO_SESSION_PROGRAMS.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.label}
+            </option>
+          ))}
+        </select>
+
+        <select
+          className="mini-select"
+          value={autoIntensity}
+          onChange={(e) => onChangeAutoIntensity(e.target.value as AutoSessionIntensity)}
+          aria-label="自动演奏强度"
+          title="自动演奏节奏强度"
+        >
+          <option value="gentle">轻柔</option>
+          <option value="balanced">标准</option>
+          <option value="deep">深度</option>
+        </select>
+
+        {autoRunning && autoStatusText && (
+          <div className="looper-pill auto-live-pill" title={autoStatusText}>
+            <span className="status-dot live" />
+            <span>{autoStatusText}</span>
+          </div>
+        )}
 
         <button
           type="button"

@@ -414,8 +414,8 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
       }
     );
 
-    // 3D Motion Looper 空间轨迹丝带与幽灵球池（保留轨迹回放指示）
-    const looperMeshes = [0, 1, 2].map(() => {
+    // 3D Motion Looper 空间轨迹丝带与幽灵球池（3 条用户循环 + 1 条自动演奏实时轨迹）
+    const looperMeshes = [0, 1, 2, 3].map(() => {
       const lineGeo = new THREE.BufferGeometry();
       const lineMat = new THREE.LineBasicMaterial({
         color: 0xdfa35c,
@@ -666,7 +666,8 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
           slot.lastLayerId = '';
           continue;
         }
-        if (slot.lastLayerId !== layer.id) {
+        const isLiveTrail = layer.id === 'auto_session_trail';
+        if (slot.lastLayerId !== layer.id || isLiveTrail) {
           const arr = new Float32Array(layer.points.length * 3);
           for (let j = 0; j < layer.points.length; j++) {
             arr[j * 3] = layer.points[j].x;
@@ -680,7 +681,7 @@ export const Ku100Stage3D: React.FC<Ku100Stage3DProps> = ({
           slot.lastLayerId = layer.id;
         }
         slot.line.visible = true;
-        slot.lineMat.opacity = layer.playing ? 0.42 : 0.14;
+        slot.lineMat.opacity = layer.playing ? (isLiveTrail ? 0.52 : 0.42) : 0.14;
         slot.dot.visible = true;
         slot.dot.position.set(
           layer.currentPoint.x,

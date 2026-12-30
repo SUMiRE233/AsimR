@@ -16,12 +16,18 @@ import {
   buildDemoLayers,
   sampleLoopAt,
 } from './looper/MotionLooper';
+import {
+  AutoSessionDirector,
+  AutoSessionIntensity,
+  AutoSessionProgramId,
+} from './looper/AutoSessionDirector';
 import { Ku100Stage3D, Pointer3DFrame } from './components/Ku100Stage3D';
 import { EffectsRack } from './components/EffectsRack';
 import { PropDock } from './components/PropDock';
 import { TransportBar } from './components/TransportBar';
 
 const LIVE_VOICE_ID = 'live';
+const AUTO_VOICE_ID = 'auto_director';
 
 export function App() {
   const [audioReady, setAudioReady] = useState(false);
@@ -32,6 +38,10 @@ export function App() {
 
   const [layers, setLayers] = useState<MotionLoopLayer[]>([]);
   const [loopArmState, setLoopArmState] = useState<'idle' | 'armed' | 'recording'>('idle');
+  const [autoRunning, setAutoRunning] = useState<boolean>(false);
+  const [autoProgram, setAutoProgram] = useState<AutoSessionProgramId>('ear_salon');
+  const [autoIntensity, setAutoIntensity] = useState<AutoSessionIntensity>('balanced');
+  const [autoStatusText, setAutoStatusText] = useState<string>('');
   const [meterDisplay, setMeterDisplay] = useState({ l: 0, r: 0 });
 
   const [isRecordingWav, setIsRecordingWav] = useState(false);
@@ -42,6 +52,12 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   const layersRef = useRef<MotionLoopLayer[]>([]);
+  const renderLayersRef = useRef<MotionLoopLayer[]>([]);
+  const directorRef = useRef<AutoSessionDirector | null>(null);
+  if (!directorRef.current) {
+    directorRef.current = new AutoSessionDirector();
+  }
+  const lastAutoStatusRef = useRef<string>('');
   const metersRef = useRef<MeterSnapshot>({
     rmsL: 0,
     rmsR: 0,
@@ -210,6 +226,39 @@ export function App() {
     setLayers(next);
   }, []);
 
+  const handleToggleAutoSession = useCallback(async () => {
+    const dir = directorRef.current!;
+    if (dir.isRunning) {
+      dir.stop();
+      audioEngine.destroyVoice(AUTO_VOICE_ID);
+      setAutoRunning(false);
+      setAutoStatusText('');
+      lastAutoStatusRef.current = '';
+      renderLayersRef.current = [...layersRef.current];
+      return;
+    }
+    await handleStartAudio();
+    dir.start(autoProgram, autoIntensity);
+    setAutoRunning(true);
+    showToast('已开启程序化 ASMR 自动演奏');
+  }, [autoIntensity, autoProgram, handleStartAudio, showToast]);
+
+  const handleChangeAutoProgram = useCallback(
+    (id: AutoSessionProgramId) => {
+      setAutoProgram(id);
+      directorRef.current?.configure(id, autoIntensity);
+    },
+    [autoIntensity]
+  );
+
+  const handleChangeAutoIntensity = useCallback(
+    (val: AutoSessionIntensity) => {
+      setAutoIntensity(val);
+      directorRef.current?.configure(autoProgram, val);
+    },
+    [autoProgram]
+  );
+
   // 主 60fps 调度循环：驱动多轨 3D Motion Looper + 读取双耳电平
   useEffect(() => {
     let rafId = 0;
@@ -221,6 +270,45 @@ export function App() {
       lastTs = ts;
 
       if (audioEngine.isReady) {
+        const autoFrame = directorRef.current?.step(dt / 1000) ?? null;
+        if (autoFrame) {
+          if (autoFrame.switchedProp) {
+            void audioEngine.ensureVoice(AUTO_VOICE_ID, autoFrame.propId, false, 0.9);
+          }
+          if (autoFrame.triggerImpulse) {
+            void audioEngine.triggerVoiceImpulse(AUTO_VOICE_ID, autoFrame.propId, {
+              x: autoFrame.x,
+              y: autoFrame.y,
+              z: autoFrame.z,
+              speed: autoFrame.speed,
+              active: autoFrame.active,
+              zone: autoFrame.zone,
+              earSide: autoFrame.earSide,
+              contactDepth: autoFrame.contactDepth,
+            });
+          } else {
+            audioEngine.updateVoice(AUTO_VOICE_ID, {
+              x: autoFrame.x,
+              y: autoFrame.y,
+              z: autoFrame.z,
+              speed: autoFrame.speed,
+              active: autoFrame.active,
+              zone: autoFrame.zone,
+              earSide: autoFrame.earSide,
+              contactDepth: autoFrame.contactDepth,
+            });
+          }
+          if (autoFrame.statusText !== lastAutoStatusRef.current) {
+            lastAutoStatusRef.current = autoFrame.statusText;
+            setAutoStatusText(autoFrame.statusText);
+          }
+          renderLayersRef.current = autoFrame.trailLayer
+            ? [...layersRef.current, autoFrame.trailLayer]
+            : [...layersRef.current];
+        } else {
+          renderLayersRef.current = layersRef.current;
+        }
+
         for (const layer of layersRef.current) {
           if (!layer.playing) continue;
           layer.cursorMs = (layer.cursorMs + dt) % layer.durationMs;
@@ -417,7 +505,7 @@ export function App() {
           cupRight={effects.cupRight}
           delayEnabled={effects.delayEnabled}
           roomPreset={effects.roomPreset}
-          layersRef={layersRef}
+          layersRef={renderLayersRef}
           metersRef={metersRef}
           ripplesRef={ripplesRef}
           onStartAudio={handleStartAudio}
@@ -436,12 +524,19 @@ export function App() {
         meterR={meterDisplay.r}
         layers={layers}
         loopArmState={loopArmState}
+        autoRunning={autoRunning}
+        autoProgram={autoProgram}
+        autoIntensity={autoIntensity}
+        autoStatusText={autoStatusText}
         isRecordingWav={isRecordingWav}
         recDurationSec={recDurationSec}
         recByteEst={recByteEst}
         lastWav={lastWav}
         lastWavName={lastWavName}
         muted={effects.muted}
+        onToggleAutoSession={() => void handleToggleAutoSession()}
+        onChangeAutoProgram={handleChangeAutoProgram}
+        onChangeAutoIntensity={handleChangeAutoIntensity}
         onToggleArmLoop={() => void handleToggleArmLoop()}
         onLoadDemoPreset={() => void handleLoadDemoPreset()}
         onToggleLayerPlay={handleToggleLayerPlay}

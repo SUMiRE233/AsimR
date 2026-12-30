@@ -2,9 +2,21 @@
 
 > **在线体验（GitHub Pages）**：https://sumire233.github.io/AsimR/ （请佩戴立体声耳机）
 
-纯前端、零后端依赖的 **3D 可旋转拟真 `Neumann KU 100` 人头麦** 实时 ASMR Web 工作台（`v0.4.0`）：在三维空间内自由旋转视角、直接拖动虚拟道具贴合硅胶耳不同解剖分区或探入耳道，实时体验双耳空间化、L1 硅胶耳气导/结构双层声学建模、多轨 3D 轨迹循环与 **`48kHz / 24-bit` 无损立体声 WAV 内录导出**。
+纯前端、零后端依赖的 **浏览器原生虚拟双耳声学引擎（`AsimR v0.8.0`）**：以拟真可旋转 `Neumann KU 100` 3D 模型为舞台，融合 **实测 KU100 近场 HRIR 卷积**、**RWTH Aachen AIR 真实房间 BRIR 声场**、**L1 硅胶耳五分区气导/结构双层声学**、**特征引导无限非重复颗粒纹理合成**、**程序化行为树自动演奏导演** 与 **`48kHz / 24-bit` 无损立体声 WAV 内录导出**。
 
 ## 核心声学与交互特性
+
+- **实测 `Neumann KU 100` 近场 HRIR 双耳引擎（`v0.5.0`）**
+  - 基于 **TH Köln Audio Group** 公开实测库（`CIRC360_NF025` + `L2702_NF050/100/150`，`48kHz / 128-tap`，`CC-BY-4.0`），编译为紧凑二进制表 `public/acoustics/ku100_nf_hrir.{bin,json}`（`292 KB`，146 球面方向 × 4 距离壳体）。
+  - 自研 `AudioWorklet`（`public/worklets/ku100-hrir-worklet.js`）实时完成球面 Top-3 + 距离插值 FIR 卷积与 128-sample 无爆音交叉淡化切换；右侧栏支持 **`KU100 实测近场` ⇄ `标准 Web HRTF`** 实时 A/B 对比。
+  - 实测侧向 `ILD` 随距离递进：`1.50m +13.90 dB` → `1.00m +14.70 dB` → `0.50m +17.37 dB` → `0.25m +22.48 dB`（`ITD 673.8 → 714.2 µs`）。贴耳与耳道（`d > 0`）仍交由 `L1` 近耳直耦模型处理，不强行外推远场测量。
+- **真实房间双耳脉冲响应 BRIR（`v0.6.0`）**
+  - 提取自 **RWTH Aachen AIR Database v1.4**（`MIT License`，4 间真实人头麦房间：`录音棚`、`静谧书房`、`瓷砖回廊`、`木质厅堂`，总计 `497 KB`）。
+  - 离线剥离直达声尖峰（避免与 KU100 直达声梳状滤波）并做 2.5ms half-Hann 起音与等能归一化；前端 `ConvolverNode(normalize=false)` + 18% 立体声交叉馈送，贴耳刮擦自动压干，且 **3D 舞台光影色温随房间预设同步联动**。
+- **特征引导无限非重复颗粒纹理（`v0.7.0`）**
+  - 对现有 48kHz 实录摩擦/流体素材做 `[RMS, ZCR, EnvFlux]` 特征秩切片语料分析，运行时按手速与耳距检索 Top-7 相近颗粒（8 步防重复环 + 50% Hann 窗等功率重叠 + 微音高抖动），消除 6 秒循环接缝；支持 **`无限颗粒重构` ⇄ `原始采样循环`** 即时 A/B 切换。
+- **程序化 ASMR 自动演奏导演（`v0.8.0`）**
+  - 零 LLM / 零 API 的层次行为状态机 + C1 Catmull-Rom 3D 样条 + **3D Ornstein-Uhlenbeck 相关随机手部微颤**，内置 **匠人耳搔** / **水沐头疗** / **助眠轻抚** 3 套节目单与 3 档节奏强度，自动完成接近、耳轮/耳背拂扫、耳甲/耳屏轻揉、耳道轻探、换耳环绕、停顿与换道具，并在 3D 舞台实时渲染动态轨迹丝带。
 
 - **原生 3D 拟真 `Neumann KU 100` 棚拍舞台（Three.js + Blender 5.0 校准）**
   - 基于 Neumann 官方高清 `KU 100` 实拍图进行 Image-to-3D 重建并经 Blender 5.0 校准比例（实测宽 `190mm` / 深 `220mm` / 高 `274mm`）、还原 Nextel 暖橄榄深灰哑光涂层、下颌红色菱形 Neumann 铭牌、背部双旋钮与 `LOW BATT.` 开关面板及 CNC 阳极氧化圆盘底座（`public/models/ku100.glb`，`0.69 MB`），配合 `RoomEnvironment` PBR 棚拍反射。
@@ -61,10 +73,15 @@ npm run dev          # 本地开发预览（http://localhost:5173）
 npm run build        # 标准生产构建
 npm run build:pages  # GitHub Pages 子路径（/AsimR/）构建
 npm run build:audio  # 可选：重建 public/audio/ 下 48kHz/24-bit WAV 音源库
+python scripts/build_ku100_hrir.py   # 可选：重编 KU100 NF-HRIR 二进制表
+python scripts/build_brir_assets.py  # 可选：按需切片提取 AIR v1.4 四间 BRIR
 python scripts/generate_ku100_model.py  # 可选：拉取官方参考图并重建原始 GLB
 ```
 
-> **模型与参考图版权说明**：`KU 100` 原始参考照片来源为 Neumann 官方公开产品页面，仅作为 3D 重建与声学工作台非商业演示校准参考；请勿将品牌商标或原始资产打包二次商用转售。
+> **声学数据与模型版权鸣谢**：
+> - `KU100 NF-HRIR`：TH Köln Audio Group（Arend et al.，`CC-BY-4.0`）。
+> - `BRIR` 房间脉冲响应：RWTH Aachen University AIR Database v1.4（Jeub et al.，`MIT License`，OpenSLR SLR20 镜像）。
+> - `KU 100` 原始参考照片来源为 Neumann 官方公开产品页面，仅作为 3D 重建与声学工作台非商业演示校准参考；请勿将品牌商标或原始资产打包二次商用转售。
 
 ## 快捷键与鼠标操作
 
